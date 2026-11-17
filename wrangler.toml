@@ -1,0 +1,43 @@
+name = "nexusdock"
+main = "src/index.ts"
+compatibility_date = "2026-06-01"
+compatibility_flags = ["nodejs_compat"]
+
+# P0: Control plane DO (users, sessions, oauth, nodes, pairing, audit, settings)
+[[durable_objects.bindings]]
+name = "CONTROL"
+class_name = "ControlDO"
+
+# P2: one DO per connected AgentDock node
+[[durable_objects.bindings]]
+name = "NODE"
+class_name = "NodeDO"
+
+# P5: recall / workflow / private-notes index
+[[durable_objects.bindings]]
+name = "RECALL"
+class_name = "RecallDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ControlDO", "NodeDO", "RecallDO"]
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = true
+
+[vars]
+# PUBLIC_URL 不写进仓库：部署时由 scripts/deploy.sh 从 .env.local 读取并
+# `wrangler secret put PUBLIC_URL`。本地 `npm run dev` 用 --var 注入 loopback。
+
+# 节省模式（针对 Workers Free 的 100,000 rows written/天 限额）
+# ECONOMY_MODE=on: alarm 兜底窗口 + 心跳落库节流 + 默认关审计
+ECONOMY_MODE = "on"
+ECONOMY_ALARM_WINDOW_MS = "300000" # alarm 兜底每 5 分钟检查一次（健康判定看 lastSeenAt，不看消息条数）
+ECONOMY_TOUCH_MS = "300000"     # 心跳 last_seen 每 5 分钟才落库一次（默认每次）
+ECONOMY_AUDIT = "off"           # 关闭审计写入（每次 INSERT 算 1 row written）
+
+# Secrets (set via `wrangler secret put`):
+#   NEXUS_MASTER_SECRET  - HMAC/AES master key (replaces the 3 on-disk key files)
+#   MCP_ACCESS_TOKEN     - static MCP token (fallback: generated + stored in DO)

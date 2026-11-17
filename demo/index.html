@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NexusDock Workers 重写 · 渐进式交付</title>
+<style>
+  :root{--bg:#0e0e10;--panel:#17171a;--panel2:#1e1e22;--line:#2a2a30;--fg:#ededf0;--mut:#9a9aa4;--acc:#7c6cff;--acc2:#21c08a;--amber:#e5a13b;--red:#e5615b;--mono:ui-monospace,SFMono-Regular,Menlo,monospace}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+  .wrap{max-width:1120px;margin:0 auto;padding:32px 24px 80px}
+  h1{font-size:26px;margin:0 0 6px;font-weight:650}
+  .sub{color:var(--mut);font-size:14px;margin-bottom:24px}
+  .live{display:inline-flex;align-items:center;gap:7px;font-size:12px;color:var(--acc2);background:#123026;border:1px solid #1c4a39;padding:4px 10px;border-radius:20px;margin-left:10px;vertical-align:middle}
+  .dot{width:7px;height:7px;border-radius:50%;background:var(--acc2);box-shadow:0 0 8px var(--acc2)}
+  .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:28px}
+  .stat{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}
+  .stat b{display:block;font-size:26px;font-weight:650;color:var(--fg)}
+  .stat span{font-size:12px;color:var(--mut)}
+  .sec-title{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:var(--mut);margin:32px 0 12px}
+  .tabs{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px}
+  .tab{background:var(--panel);border:1px solid var(--line);color:var(--mut);padding:8px 14px;border-radius:8px;cursor:pointer;font-size:13px;transition:.15s}
+  .tab:hover{border-color:var(--acc)}
+  .tab.on{background:var(--acc);border-color:var(--acc);color:#fff}
+  .phase-card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px;display:grid;grid-template-columns:1fr 1fr;gap:22px}
+  .phase-card h2{margin:0 0 4px;font-size:19px}
+  .badge{display:inline-block;font-size:11px;color:var(--acc2);background:#123026;border:1px solid #1c4a39;padding:2px 8px;border-radius:6px;margin-left:8px}
+  .desc{color:var(--mut);font-size:14px;margin-bottom:14px}
+  .feat{list-style:none;padding:0;margin:0}
+  .feat li{font-size:13px;padding:6px 0 6px 22px;position:relative;color:#d5d5da}
+  .feat li:before{content:"›";position:absolute;left:4px;color:var(--acc);font-weight:700}
+  pre{background:#0a0a0c;border:1px solid var(--line);border-radius:10px;padding:14px;overflow:auto;font-family:var(--mono);font-size:12px;line-height:1.55;margin:0;color:#cdd3de;max-height:340px}
+  .kw{color:#c792ea}.fn{color:#82aaff}.str{color:#c3e88d}.cm{color:#5c6370;font-style:italic}.num{color:#f78c6c}
+  .code-hd{font-size:11px;color:var(--mut);margin-bottom:8px;font-family:var(--mono)}
+  .map{display:grid;grid-template-columns:1fr 40px 1fr;gap:12px;align-items:stretch}
+  .mapcol{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}
+  .mapcol h3{margin:0 0 12px;font-size:14px}
+  .maprow{display:flex;justify-content:space-between;gap:10px;font-size:12px;padding:9px 0;border-bottom:1px solid var(--line)}
+  .maprow:last-child{border:none}
+  .maprow code{font-family:var(--mono);font-size:11px}
+  .go{color:var(--amber)}.wo{color:var(--acc2)}
+  .arrow{display:flex;align-items:center;justify-content:center;color:var(--acc);font-size:22px}
+  .sim{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px}
+  .simbar{display:flex;gap:10px;align-items:center;margin-bottom:16px;flex-wrap:wrap}
+  button{background:var(--acc);border:none;color:#fff;padding:9px 16px;border-radius:8px;cursor:pointer;font-size:13px;font-weight:500}
+  button:hover{filter:brightness(1.12)}
+  button.ghost{background:var(--panel2);border:1px solid var(--line);color:var(--fg)}
+  .log{background:#0a0a0c;border:1px solid var(--line);border-radius:10px;padding:14px;font-family:var(--mono);font-size:12px;min-height:220px;max-height:320px;overflow:auto}
+  .log .line{padding:3px 0;opacity:0;transform:translateY(4px);animation:in .25s forwards}
+  @keyframes in{to{opacity:1;transform:none}}
+  .dir{color:var(--mut)}.p2{color:var(--acc)}.p3{color:var(--acc2)}.ok{color:var(--acc2)}
+  .foot{margin-top:32px;color:var(--mut);font-size:12px;border-top:1px solid var(--line);padding-top:18px}
+  @media(max-width:760px){.stats{grid-template-columns:repeat(2,1fr)}.phase-card{grid-template-columns:1fr}.map{grid-template-columns:1fr}.arrow{transform:rotate(90deg)}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>NexusDock → Cloudflare Workers <span class="live"><span class="dot"></span>已部署运行</span></h1>
+  <div class="sub">Go 单体按协议等价重写为 TypeScript · 渐进式 9 阶段，每阶段结束都可运行可验证 · https://<your-domain></div>
+
+  <div class="stats">
+    <div class="stat"><b>9/9</b><span>渐进阶段完成</span></div>
+    <div class="stat"><b>4022</b><span>重写源码行数</span></div>
+    <div class="stat"><b>57</b><span>测试全绿</span></div>
+    <div class="stat"><b>11</b><span>测试文件</span></div>
+  </div>
+
+  <div class="sec-title">渐进式阶段 · 点击任意一个查看该阶段真实重写内容</div>
+  <div class="tabs" id="tabs"></div>
+  <div class="phase-card" id="phaseCard"></div>
+
+  <div class="sec-title">架构映射 · 为什么必须重写而不是配置</div>
+  <div class="map">
+    <div class="mapcol">
+      <h3 class="go">Go 原版依赖</h3>
+      <div class="maprow"><span>可写文件系统</span><code class="go">/var/lib/nexus</code></div>
+      <div class="maprow"><span>裸 TCP 劫持</span><code class="go">http.Hijack()</code></div>
+      <div class="maprow"><span>进程内状态</span><code class="go">Hub.map + chan</code></div>
+      <div class="maprow"><span>本地 SQLite 文件</span><code class="go">modernc.org/sqlite</code></div>
+      <div class="maprow"><span>age / Argon2</span><code class="go">原生加密库</code></div>
+    </div>
+    <div class="arrow">→</div>
+    <div class="mapcol">
+      <h3 class="wo">Workers 重写实现</h3>
+      <div class="maprow"><span>DO SQLite + R2 预留</span><code class="wo">schema.ts</code></div>
+      <div class="maprow"><span>WS Hibernation</span><code class="wo">WebSocketPair</code></div>
+      <div class="maprow"><span>DO 单线程 + attachment</span><code class="wo">NodeDO</code></div>
+      <div class="maprow"><span>DO 事务</span><code class="wo">UPDATE…RETURNING</code></div>
+      <div class="maprow"><span>WebCrypto</span><code class="wo">AES-GCM / PBKDF2</code></div>
+    </div>
+  </div>
+
+  <div class="sec-title">可运行演示 · 逐步走一遍 P2→P3 的协议重写（节点连接 + RPC 桥）</div>
+  <div class="sim">
+    <div class="simbar">
+      <button id="run">▶ 播放协议流程</button>
+      <button id="reset" class="ghost">重置</button>
+      <span class="sub" style="margin:0">模拟 AgentDock 节点通过 Workers 中继完成握手并响应一次 runtime 请求</span>
+    </div>
+    <div class="log" id="log"></div>
+  </div>
+
+  <div class="foot">
+    验证：typecheck 无错误 · 57 测试全绿（11 文件，含真实 WS 握手 / 完整 RPC 往返 / 分块下载 / OAuth 全流程）· wrangler dry-run 通过 · 线上端点 /health /ready UI OAuth 元数据 MCP 保护全部实测。<br>
+    交付物：<code style="font-family:var(--mono)">nexusdock-workers/</code> · 文档 ARCHITECTURE.md / PROGRESS.md / README.md · 线上 https://<your-domain>
+  </div>
+</div>
+
+<script>
+const phases = [
+  {id:"P0",t:"地基",d:"Worker 入口 + 3 个 SQLite Durable Object + 照搬 Go 的 20 张控制表 schema。这段是重写能成立的底座——把单机状态搬进可休眠的 DO。",
+   feats:["Worker fetch 入口 + 统一路由/错误体","ControlDO / NodeDO / RecallDO 三个 SQLite DO","22 条 CREATE TABLE + 索引/约束","health / ready / systemStatus"],
+   code:`<span class="cm">// src/index.ts — Worker 入口</span>\n<span class="kw">export</span> { ControlDO } <span class="kw">from</span> <span class="str">"./do/ControlDO"</span>;\n<span class="kw">export</span> { NodeDO } <span class="kw">from</span> <span class="str">"./do/NodeDO"</span>;\n<span class="kw">export</span> { RecallDO } <span class="kw">from</span> <span class="str">"./do/RecallDO"</span>;\n\n<span class="kw">export default</span> {\n  <span class="kw">async</span> <span class="fn">fetch</span>(request, env, ctx) {\n    <span class="kw">return</span> <span class="fn">handleRequest</span>(request, env, ctx);\n  }\n};\n\n<span class="cm">// wrangler.toml — DO 必须声明为 sqlite 类</span>\n[[migrations]]\ntag = <span class="str">"v1"</span>\nnew_sqlite_classes = [<span class="str">"ControlDO"</span>, <span class="str">"NodeDO"</span>, <span class="str">"RecallDO"</span>]`},
+  {id:"P1",t:"认证",d:"把 Go 的 Argon2id + Cookie session + CSRF 重写为 Workers 版。Workers 没有 Argon2，用 PBKDF2-SHA256(600k) 并在格式里标注算法。关键是自描述错误：DO RPC 会丢自定义错误属性。",
+   feats:["PBKDF2 密码哈希 + 常量时间校验","session token 只存 hash + 滑动过期","CSRF=HMAC(session|salt) + 同源校验","账号/IP 指数退避限流","AppError.name 自描述跨 DO RPC"],
+   code:`<span class="cm">// src/lib/crypto.ts</span>\n<span class="kw">export async function</span> <span class="fn">hashPassword</span>(password) {\n  <span class="kw">const</span> salt = <span class="fn">randomBytes</span>(<span class="num">16</span>);\n  <span class="kw">const</span> key = <span class="kw">await</span> <span class="fn">pbkdf2</span>(password, salt, <span class="num">600000</span>);\n  <span class="kw">return</span> \`$pbkdf2-sha256$i=600000\${hex(salt)}\${hex(key)}\`;\n}\n\n<span class="cm">// src/lib/errors.ts — DO RPC 会丢属性，编码进 name</span>\n<span class="kw">this</span>.name = <span class="str">"NXErr:"</span> + <span class="fn">JSON.stringify</span>({code, status, details});\n<span class="cm">// 路由层 fromRpcError() 解析 name 还原 code/status</span>`},
+  {id:"P2",t:"配对与节点",d:"这是重写最硬的一块：把 gorilla/websocket + http.Hijack 换成 Workers WebSocketPair + Hibernation。配对码用 DO 单线程做原子单次消费。",
+   feats:["配对码 UPDATE…RETURNING 原子单次消费","device token 只存 hash","NodeDO.fetch 建 WebSocketPair","node.hello → node.ready 握手","心跳 alarm + 在线状态回写 ControlDO"],
+   code:`<span class="cm">// src/do/NodeDO.ts — WS 升级（替代 http.Hijack）</span>\n<span class="kw">async</span> <span class="fn">fetch</span>(request) {\n  <span class="kw">const</span> [client, server] = <span class="kw">new</span> <span class="fn">WebSocketPair</span>();\n  <span class="kw">await this</span>.<span class="fn">attach</span>(server, nodeId);\n  <span class="kw">return new</span> <span class="fn">Response</span>(<span class="kw">null</span>, {status:<span class="num">101</span>, webSocket:client});\n}\n<span class="fn">attach</span>(ws, nodeId) {\n  ws.<span class="fn">serializeAttachment</span>({nodeId, generation});\n  <span class="kw">this</span>.ctx.<span class="fn">acceptWebSocket</span>(ws);   <span class="cm">// Hibernation</span>\n}\n\n<span class="cm">// ControlDO — 配对码单次消费（不用 rowsWritten，它不可靠）</span>\n<span class="kw">const</span> consumed = <span class="kw">this</span>.sql.<span class="fn">exec</span>(\n  <span class="str">"UPDATE pairing_codes SET used_at=? WHERE code_hash=? AND used_at IS NULL AND expires_at>? RETURNING id"</span>\n).<span class="fn">toArray</span>();\n<span class="kw">if</span> (consumed.length !== <span class="num">1</span>) <span class="kw">throw</span> <span class="str">"配对码无效"</span>;`},
+  {id:"P3",t:"RPC 桥",d:"把 Hub.Invoke 的进程内 channel pending，重写成 DO 内的 pending 状态机。HTTP 请求经 DO 的 invoke() 转成 tool.invoke，节点回 tool.result 后按 request_id resolve。",
+   feats:["pending Map<req_id, deferred>","8s 超时 → tool.cancel","断连 failAllPending","traceparent/tracestate 透传","HTTP runtime 请求映射成 RPC"],
+   code:`<span class="cm">// src/do/NodeDO.ts — 替代 pending map[string]chan</span>\n<span class="kw">async</span> <span class="fn">invoke</span>(operation, args, opts) {\n  <span class="kw">const</span> requestId = <span class="fn">newID</span>(<span class="str">"req"</span>);\n  <span class="kw">const</span> promise = <span class="kw">new</span> <span class="fn">Promise</span>((resolve, reject) => {\n    <span class="kw">const</span> timer = <span class="fn">setTimeout</span>(() => {\n      p.ws.<span class="fn">send</span>({type:<span class="str">"tool.cancel"</span>, request_id:requestId});\n      <span class="fn">reject</span>(<span class="str">"timeout"</span>);\n    }, <span class="num">8000</span>);\n    <span class="kw">this</span>.pending.<span class="fn">set</span>(requestId, {resolve, reject, ws, timer});\n  });\n  ws.<span class="fn">send</span>(<span class="fn">JSON.stringify</span>({type:<span class="str">"tool.invoke"</span>, request_id:requestId, operation, arguments:args}));\n  <span class="kw">return</span> promise;\n}\n<span class="cm">// webSocketMessage: tool.result/error 按 request_id resolve/reject</span>`},
+  {id:"P4",t:"MCP 网关",d:"用轻量手写 JSON-RPC 替代 Go 的 modelcontextprotocol SDK，覆盖 initialize/tools/list/tools/call。OAuth 完整重写：DCR + PKCE S256 + refresh 重放检测。",
+   feats:["Streamable HTTP，无状态 JSON 响应","工具注册表 + 节点工具 node_id 路由","MCP token / OAuth bearer / cookie 三合一认证","DCR + PKCE S256 + refresh rotation","refresh history 表做重放检测"],
+   code:`<span class="cm">// src/routes/mcp.ts — JSON-RPC 分发</span>\n<span class="kw">switch</span> (method) {\n  <span class="kw">case</span> <span class="str">"initialize"</span>: <span class="kw">return</span> <span class="fn">ok</span>(id, {protocolVersion, capabilities, serverInfo});\n  <span class="kw">case</span> <span class="str">"tools/list"</span>: <span class="kw">return</span> <span class="fn">ok</span>(id, {tools: NEXUS_TOOLS});\n  <span class="kw">case</span> <span class="str">"tools/call"</span>: {\n    <span class="kw">const</span> nodeId = args.node_id;               <span class="cm">// 路由键</span>\n    <span class="kw">const</span> stub = env.NODE.<span class="fn">get</span>(env.NODE.<span class="fn">idFromName</span>(nodeId));\n    <span class="kw">const</span> res = <span class="kw">await</span> stub.<span class="fn">invoke</span>(<span class="str">"tool.call"</span>, {tool:name, arguments:cleanArgs});\n    <span class="kw">return</span> <span class="fn">ok</span>(id, <span class="fn">normalizeNodeToolResult</span>(res));\n  }\n}`},
+  {id:"P5",t:"Recall/Workflow",d:"Go 版用文件系统存 Recall 和 Workflow，Workers 没有文件系统——全部重写进 RecallDO 的 SQLite 表。保留字段加权词法搜索和路径白名单隔离。",
+   feats:["Recall CRUD + 路径白名单 + 确认写入","字段加权搜索(文件名8/front7/标题6/路径5/正文1)","context-index 分类配额 + 字节预算","workflow 不可变版本 + 退役 + match","私密笔记元数据搜索，正文永不返回"],
+   code:`<span class="cm">// src/do/RecallDO.ts — 字段加权搜索</span>\n<span class="kw">for</span> (<span class="kw">const</span> term <span class="kw">of</span> terms) {\n  <span class="kw">if</span> (filename.<span class="fn">includes</span>(term)) score += <span class="num">8</span>;\n  <span class="kw">if</span> (fmText.<span class="fn">includes</span>(term)) score += <span class="num">7</span>;\n  <span class="kw">if</span> (title.<span class="fn">includes</span>(term)) score += <span class="num">6</span>;\n  <span class="kw">if</span> (path.<span class="fn">includes</span>(term)) score += <span class="num">5</span>;\n  score += lowerBody.<span class="fn">split</span>(term).length - <span class="num">1</span>;  <span class="cm">// 正文 +1/次</span>\n}\n<span class="kw">if</span> (lowerBody.<span class="fn">includes</span>(query)) score += <span class="num">20</span>;  <span class="cm">// 整句命中</span>\n\n<span class="cm">// workflow 发布：同版本不可覆盖，新版本自动退役旧版</span>\n<span class="kw">if</span> (<span class="fn">exists</span>(id, version)) <span class="kw">throw</span> <span class="str">"VERSION_IMMUTABLE"</span>;`},
+  {id:"P6",t:"Artifact/加密",d:"把文件签名密钥和 age 加密重写成基于 masterSecret 的 WebCrypto 方案。分块下载经 artifact.read RPC，逐块校验 offset/size，最后 SHA 校验通过才放行。",
+   feats:["HMAC-SHA256 签名 URL（NUL 连接元组）","分块下载 + offset/size 强校验","最终 SHA 不匹配则拒绝整个响应","AES-GCM 备份替代 age/X25519","HKDF 派生 key，密文不回显"],
+   code:`<span class="cm">// src/routes/artifacts.ts — 分块下载 + SHA 校验</span>\n<span class="kw">while</span> (iterations++ < maxIterations) {\n  <span class="kw">const</span> res = <span class="kw">await</span> stub.<span class="fn">invoke</span>(<span class="str">"artifact.read"</span>, {offset, max_bytes});\n  <span class="kw">if</span> (res.offset !== offset) <span class="kw">throw</span> <span class="str">"offset mismatch"</span>;\n  <span class="fn">chunks</span>.<span class="fn">push</span>(<span class="fn">decodeBase64</span>(res.data_base64));\n  offset = res.next_offset;\n  <span class="kw">if</span> (res.eof) <span class="kw">break</span>;\n}\n<span class="kw">const</span> digest = <span class="kw">await</span> crypto.subtle.<span class="fn">digest</span>(<span class="str">"SHA-256"</span>, all);\n<span class="kw">if</span> (<span class="fn">hex</span>(digest) !== sha) <span class="kw">throw</span> <span class="str">"final sha mismatch"</span>;  <span class="cm">// 坏数据不放行</span>`},
+  {id:"P7",t:"前端运维",d:"复用原版编译好的 React SPA（web_dist → public/），用 Workers Static Assets 托管。加了完整安全头和远程 admin 初始化通道。",
+   feats:["SPA 静态资源 immutable 缓存","SPA fallback no-store","CSP/COOP/CORP/X-Frame 安全头","NEXUS_ADMIN_BOOTSTRAP 远程初始化","scripts/deploy.sh 一键部署"],
+   code:`<span class="cm">// wrangler.toml</span>\n[assets]\ndirectory = <span class="str">"./public"</span>\nbinding = <span class="str">"ASSETS"</span>\nrun_worker_first = <span class="kw">true</span>\n\n<span class="cm">// 路由：静态资源 vs SPA fallback</span>\n<span class="kw">if</span> (path.<span class="fn">startsWith</span>(<span class="str">"/ui/assets/"</span>)) {\n  <span class="kw">return</span> <span class="fn">serveAsset</span>(req, {cache:<span class="str">"immutable"</span>});\n}\n<span class="kw">if</span> (!path.<span class="fn">includes</span>(<span class="str">"."</span>)) {\n  <span class="kw">return</span> <span class="fn">serveAsset</span>(<span class="str">"/index.html"</span>, {cache:<span class="str">"no-store"</span>});\n}`},
+  {id:"P8",t:"AI 增强",d:"Embedding 语义搜索作为可选增强，失败自动降级。API key 用 AES-GCM 加密存储不回显；外部 endpoint 挂了就退到本地 bigram embedding 或纯词法。",
+   feats:["OpenAI 兼容 embedding 客户端","RRF 融合词法 + 语义排序","无外部服务时本地 bigram 降级","API key HKDF+AES-GCM 加密","设置端点永不回显密文"],
+   code:`<span class="cm">// src/routes/ai.ts — 语义搜索，失败降级</span>\n<span class="kw">try</span> {\n  <span class="kw">if</span> (cfg.enabled && cfg.endpoint) {\n    vectors = <span class="kw">await</span> <span class="fn">embedTexts</span>(cfg, [query, ...docs]);\n  } <span class="kw">else</span> {\n    qVec = <span class="fn">localEmbed</span>(query);  <span class="cm">// 本地降级</span>\n  }\n} <span class="kw">catch</span> {\n  <span class="kw">return</span> lexicalIds.<span class="fn">map</span>((id,i)=>({id, score:<span class="num">1</span>/(<span class="num">60</span>+i)})); <span class="cm">// 纯词法兜底</span>\n}\n<span class="kw">return</span> <span class="fn">rrfFuse</span>(lexicalIds, semanticIds);`}
+];
+
+const tabs=document.getElementById('tabs'), card=document.getElementById('phaseCard');
+phases.forEach((p,i)=>{const b=document.createElement('button');b.className='tab'+(i===0?' on':'');b.textContent=p.id+' · '+p.t;b.onclick=()=>{document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));b.classList.add('on');render(i)};tabs.appendChild(b)});
+function render(i){const p=phases[i];card.innerHTML=`
+  <div>
+    <h2>${p.id} · ${p.t}<span class="badge">✓ 完成</span></h2>
+    <div class="desc">${p.d}</div>
+    <ul class="feat">${p.feats.map(f=>`<li>${f}</li>`).join('')}</ul>
+  </div>
+  <div><div class="code-hd">真实重写代码 · src/</div><pre>${p.code}</pre></div>`}
+render(0);
+
+const steps=[
+  ['dir','→ 节点: GET /v1/nodes/connect  (Authorization: Bearer nx_...)'],
+  ['p2','Worker: authenticateDeviceToken() → nodeId，转发 WS 升级到 NodeDO'],
+  ['p2','NodeDO: new WebSocketPair() + acceptWebSocket()，generation=gen_xxx'],
+  ['ok','✓ 101 Switching Protocols'],
+  ['dir','← 节点: {"type":"node.hello","protocol_version":"2","hello":{...}}'],
+  ['p2','NodeDO: 校验 hello → ControlDO.updateHello() 落库能力'],
+  ['dir','→ 节点: {"type":"node.ready","heartbeat_ms":30000,"public_url":"..."}'],
+  ['ok','✓ 握手完成，ControlDO 标记 online=1'],
+  ['dir','← 节点: {"type":"node.heartbeat"}'],
+  ['dir','→ 节点: {"type":"node.heartbeat"}  (ack)'],
+  ['dir','HTTP: GET /v1/runtime/nodes/{id}/overview  (admin session)'],
+  ['p3','NodeDO.invoke("runtime.request", {method:"GET", path:"/internal/runtime/overview"})'],
+  ['dir','→ 节点: {"type":"tool.invoke","request_id":"req_xxx","operation":"runtime.request",...}'],
+  ['ok','← 节点: {"type":"tool.result","request_id":"req_xxx","result":{ok:true,tasks:[...]}}'],
+  ['p3','resolvePending(req_xxx) → HTTP 200 {ok:true,tasks:[...]}'],
+  ['ok','✓ 一次完整的 HTTP→WS RPC 往返']
+];
+const log=document.getElementById('log');
+function draw(n){log.innerHTML='';for(let i=0;i<n;i++){const[c,t]=steps[i];const d=document.createElement('div');d.className='line '+c;d.textContent=t;log.appendChild(d)}log.scrollTop=log.scrollHeight}
+let running=false;
+document.getElementById('run').onclick=()=>{if(running)return;running=true;let n=0;draw(0);const t=setInterval(()=>{n++;draw(n);if(n>=steps.length){clearInterval(t);running=false}},260)};
+document.getElementById('reset').onclick=()=>{draw(0);running=false};
+draw(0);
+</script>
+</body>
+</html>

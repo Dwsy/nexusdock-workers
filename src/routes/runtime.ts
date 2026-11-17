@@ -1,0 +1,160 @@
+import type { Env, ControlDO } from "../do/ControlDO";
+import { AppError, json, fromRpcError } from "../lib/errors";
+import { OP } from "../lib/constants";
+import { requireFullSession } from "./auth";
+
+/**
+ * Proxy an HTTP request to a connected AgentDock node via runtime.request.
+ * Mirrors the Go version's invokeRuntime(): builds {method, path, query, body}
+ * and sends it as a single WS RPC, then maps RemoteError -> HTTP.
+ */
+export async function proxyToNode(
+  request: Request,
+  env: Env,
+  control: DurableObjectStub<ControlDO>,
+  nodeId: string,
+  remotePath: string,
+  opts: { method?: string; body?: unknown } = {},
+): Promise<Response> {
+  const node = await control.getNode(nodeId);
+  if (!node) throw new AppError("AGENTDOCK_NODE_NOT_FOUND", "node not found", 404);
+
+  const url = new URL(request.url);
+  const query: Record<string, string> = {};
+  url.searchParams.forEach((v, k) => { query[k] = v; });
+
+  const stub = env.NODE.get(env.NODE.idFromName(nodeId));
+  const traceparent = request.headers.get("traceparent") ?? undefined;
+  const tracestate = request.headers.get("tracestate") ?? undefined;
+
+  let result: unknown;
+  try {
+    result = await stub.invoke(OP.RUNTIME_REQUEST, {
+      method: opts.method ?? request.method,
+      path: remotePath,
+      query,
+      body: opts.body ?? null,
+    }, { traceparent, tracestate });
+  } catch (e) {
+    throw mapNodeError(e);
+  }
+  return json(result);
+}
+
+/** Map node RPC errors to HTTP codes like the Go version. */
+function mapNodeError(err: unknown): AppError {
+  const msg = err instanceof Error ? err.message : String(err);
+  const name = err instanceof Error ? err.name : "";
+
+  // NodeRemoteError self-describes via name = "NodeRemoteError:{...}". Across
+  // DO RPC, workerd folds it into message as "NodeRemoteError:{...}: <msg>".
+  const marker = "NodeRemoteError:";
+  const at = msg.indexOf(marker);
+  if (at >= 0) {
+    try {
+      const rest = msg.slice(at + marker.length);
+      const jsonStr = extractBalancedObject(rest);
+      const r = JSON.parse(jsonStr) as { code?: string; message?: string; category?: string };
+      const category = r.category ?? "";
+      const status = category === "validation" ? 400 : category === "not_found" ? 404 : category === "conflict" ? 409 : 500;
+      return new AppError("AGENTDOCK_RUNTIME_REQUEST_FAILED", r.message ?? r.code ?? "node request failed", status, { code: r.code, category });
+    } catch { /* fall through */ }
+  }
+  if (name.startsWith(marker)) {
+    try {
+      const r = JSON.parse(name.slice(marker.length)) as { code?: string; message?: string; category?: string };
+      const category = r.category ?? "";
+      const status = category === "validation" ? 400 : category === "not_found" ? 404 : category === "conflict" ? 409 : 500;
+      return new AppError("AGENTDOCK_RUNTIME_REQUEST_FAILED", r.message ?? r.code ?? "node request failed", status, { code: r.code, category });
+    } catch { /* fall through */ }
+  }
+  // AppError thrown by NodeDO crosses RPC as NXErr:<json>; keep its own
+  // status/code (503 offline, 504 timeout, 400 validation).
+  const app = fromRpcError(err);
+  if (app) return app;
+
+  // Same-realm (unlikely across RPC) with a live `remote` object. workerd also
+  // sets `remote: true` on every RPC error, so only an object is a payload.
+  const remote = err && typeof err === "object" ? (err as { remote?: unknown }).remote : undefined;
+  if (remote && typeof remote === "object") {
+    const r = remote as { code?: string; message?: string; category?: string };
+    const category = r.category ?? "";
+    const status = category === "validation" ? 400 : category === "not_found" ? 404 : category === "conflict" ? 409 : 500;
+    return new AppError("AGENTDOCK_RUNTIME_REQUEST_FAILED", r.message ?? r.code ?? "node request failed", status, { code: r.code, category });
+  }
+  if (err instanceof AppError) return err;
+  if (msg.includes("AGENTDOCK_CONNECTION_UNAVAILABLE") || msg.includes("offline") || msg.includes("not ready") || msg.includes("disconnected")) {
+    return new AppError("AGENTDOCK_CONNECTION_UNAVAILABLE", "node offline", 503);
+  }
+  if (msg.includes("timed out")) {
+    return new AppError("AGENTDOCK_RUNTIME_UNREACHABLE", "node request timed out", 504);
+  }
+  return new AppError("AGENTDOCK_RUNTIME_UNREACHABLE", "node unreachable", 503);
+}
+
+/** Extract the first balanced {...} object from a string (handles nested colons/braces). */
+function extractBalancedObject(s: string): string {
+  const start = s.indexOf("{");
+  if (start < 0) return s;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < s.length; i++) {
+    const ch = s[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') { inString = true; continue; }
+    if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0) return s.slice(start, i + 1);
+    }
+  }
+  return s;
+}
+
+/**
+ * Route table for the runtime proxy endpoints. Returns a Response if the path
+ * matched a runtime route, otherwise null so the main router can continue.
+ */
+export async function handleRuntimeRoute(
+  request: Request,
+  env: Env,
+  control: DurableObjectStub<ControlDO>,
+  path: string,
+): Promise<Response | null> {
+  await requireFullSession(request, control);
+  const m = /^\/v1\/runtime\/nodes\/([^/]+)\/(.+)$/.exec(path);
+  if (!m) return null;
+  const nodeId = decodeURIComponent(m[1]);
+  const sub = m[2];
+  const method = request.method.toUpperCase();
+
+  // Diagnostics + overview have dedicated remote paths.
+  if (sub === "diagnostics" && method === "GET") {
+    return proxyToNode(request, env, control, nodeId, "/internal/runtime/diagnostics");
+  }
+  if (sub === "overview" && method === "GET") {
+    return proxyToNode(request, env, control, nodeId, "/internal/runtime/overview");
+  }
+  if (sub === "evolve" && method === "POST") {
+    const body = await request.json().catch(() => ({}));
+    return proxyToNode(request, env, control, nodeId, "/internal/runtime/evolve", { method: "POST", body });
+  }
+
+  // Generic passthrough: tasks, skills, plugins, mcp, etc.
+  // /v1/runtime/nodes/{id}/tasks/{file} -> /internal/runtime/tasks/{file}
+  const remotePath = "/internal/runtime/" + sub;
+  if (method === "GET" || method === "DELETE") {
+    return proxyToNode(request, env, control, nodeId, remotePath, { method });
+  }
+  if (method === "POST") {
+    const body = await request.json().catch(() => ({}));
+    return proxyToNode(request, env, control, nodeId, remotePath, { method, body });
+  }
+  throw new AppError("NOT_FOUND", "runtime route not found", 404);
+}

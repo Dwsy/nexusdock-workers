@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.wrangler/
+*.log
+.playwright-cli/
+.DS_Store
+
+# 本地部署数据与凭证：绝不提交
+.env
+.env.*
+!.env.example
+.dev.vars*
