@@ -12,12 +12,14 @@
 
 ## 先读这些（按顺序）
 
-1. `README.md` — 总览、如何跑、线上状态、文档导航
-2. `DECISIONS.md` — 15 条技术决策（背景/选项/选择/依据/代价），**别推翻已有决策，除非有取证理由**
-3. `PROGRESS.md` — P0–P9 + 线上运维的进度和所有踩坑
-4. `IMPLEMENTATION.md` — 逐阶段"写了什么"：源码文件、核心代码、测试、验证命令
-5. `ARCHITECTURE.md` — 架构与 Go→Workers 机制映射
-6. `RESOURCE_USAGE.md` — 资源消耗取证 + 节省模式
+1. `AGENTS.md` — 项目级硬规则（协议不变量、隐私、测试、平台坑）
+2. `README.md` — 英文默认；中文版见 `README.zh-CN.md`
+3. `docs/移植进度表.md` — 逐阶段状态、7 条验收、已知差异
+4. `DECISIONS.md` — 15 条技术决策（背景/选项/选择/依据/代价），**别推翻已有决策，除非有取证理由**
+5. `PROGRESS.md` — P0–P10 + 线上运维的进度和所有踩坑
+6. `IMPLEMENTATION.md` — 逐阶段"写了什么"：源码文件、核心代码、测试、验证命令
+7. `ARCHITECTURE.md` — 架构与 Go→Workers 机制映射
+8. `RESOURCE_USAGE.md` — 资源消耗取证 + 节省模式
 
 ## 当前真实状态（取证，别信过时描述）
 

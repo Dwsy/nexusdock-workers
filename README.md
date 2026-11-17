@@ -1,98 +1,102 @@
-# NexusDock — Cloudflare Workers 版
+# NexusDock — Cloudflare Workers Edition
 
-把 Go 版 [uvwt/nexusdock](https://github.com/uvwt/nexusdock) 用 TypeScript 等价重写，跑在 Cloudflare Workers 上。渐进式实现，每个阶段都可运行、可验证。
+English | [简体中文](./README.zh-CN.md)
 
-文档导航（完整决策 + 进度）：
-- **[DECISIONS.md](./DECISIONS.md)** — **完整决策日志**：14 条技术决策，每条含背景→选项→选择→取证依据→代价（"为什么这么写"看这份）
-- **[PROGRESS.md](./PROGRESS.md)** — **完整进度**：P0–P9 + 线上运维状态总览、逐阶段明细、所有踩坑
-- [IMPLEMENTATION.md](./IMPLEMENTATION.md) — 功能实现清单：逐阶段列源码/核心代码/测试/验证命令（"写了什么"看这份）
-- [ARCHITECTURE.md](./ARCHITECTURE.md) — 架构设计与 Go→Workers 机制映射
-- [RESOURCE_USAGE.md](./RESOURCE_USAGE.md) — 资源消耗取证 + 节省模式（写入 -90%，11→115 节点）
+An equivalent TypeScript rewrite of [uvwt/nexusdock](https://github.com/uvwt/nexusdock), running on Cloudflare Workers. Implemented in verifiable stages; every stage can be run and tested independently.
 
-## 架构
+Documentation:
+- **[docs/移植进度表.md](./docs/移植进度表.md)** — porting progress table (Chinese): stage-by-stage status, acceptance checklist, and known gaps
+- **[DECISIONS.md](./DECISIONS.md)** — decision log (15 entries): context → options → choice → evidence → cost ("why it is built this way")
+- **[PROGRESS.md](./PROGRESS.md)** — full progress: P0–P10, online operations, every pitfall
+- [IMPLEMENTATION.md](./IMPLEMENTATION.md) — what was implemented per stage: source files, key code, tests, verification commands
+- [ARCHITECTURE.md](./ARCHITECTURE.md) — architecture and Go → Workers mechanism mapping
+- [RESOURCE_USAGE.md](./RESOURCE_USAGE.md) — resource measurements and economy mode (−90% writes, 11 → 115 nodes)
 
-- **Worker**（`src/index.ts`，`src/routes/`）：路由分发、认证、MCP Streamable HTTP、静态 UI
-- **ControlDO**：账号/session/OAuth/节点注册表/配对码/MCP token/审计（单实例，强一致）
-- **NodeDO**（每节点一个）：WebSocket Hibernation 长连接、pending RPC、心跳 alarm、Artifact 分块
-- **RecallDO**：Recall/workflow/private-notes/lifecycle 索引与内容（DO SQLite）
+## Architecture
 
-## 本地开发
+- **Worker** (`src/index.ts`, `src/routes/`): routing, authentication, MCP Streamable HTTP, static UI
+- **ControlDO**: accounts / sessions / OAuth / node registry / pairing codes / MCP token / audit (single instance, strongly consistent)
+- **NodeDO** (one per node): WebSocket Hibernation, pending RPC, heartbeat alarm, artifact chunks
+- **RecallDO**: Recall / workflow / private-notes / lifecycle index and content (DO SQLite)
+
+## Local development
 
 ```bash
 npm install
-npm run typecheck       # 类型检查
-npm test                # vitest-pool-workers，76 个测试
-npm run verify:phases   # 逐阶段验证：13/13 项独立通过（渐进式证据）
-npm run dev             # wrangler dev（local）
+npm run typecheck       # type check
+npm test                # vitest-pool-workers, 76 tests
+npm run verify:phases   # stage-by-stage verification: 13/13
+npm run dev             # wrangler dev (local)
 ```
 
-## 部署（从空账号到线上可用）
+## Deployment (empty account → working deployment)
 
-前提：`npx wrangler login`，且 `wrangler.toml` 的 `name` 是可用的 Worker 名。
+Prerequisites: `npx wrangler login`; the `name` in `wrangler.toml` must be an available Worker name.
 
 ```bash
-bash scripts/deploy.sh https://your-domain.example
+cp .env.example .env.local   # set NEXUS_PUBLIC_URL (git-ignored)
+bash scripts/deploy.sh
 ```
 
-脚本按顺序做：登录态检查 → `typecheck` + 全量测试 → 从 `.env.local` 写入 `PUBLIC_URL` secret → 生成 `NEXUS_MASTER_SECRET`（已存在则保留）→ `wrangler deploy` → 轮询 `/health` `/ready` → 未初始化则进入 `scripts/init-admin.sh`（凭证本地输入）→ 登录验证 → 删除一次性 `NEXUS_ADMIN_BOOTSTRAP`。
+The script performs: login check → `typecheck` + full test suite → inject `PUBLIC_URL` via `wrangler deploy --var` → create `NEXUS_MASTER_SECRET` if missing → deploy → poll `/health` and `/ready` → run `scripts/init-admin.sh` when the instance is not initialized → verify login → delete the one-time `NEXUS_ADMIN_BOOTSTRAP` secret.
 
-手工等价步骤：
+Manual equivalent:
 
 ```bash
-# 主密钥（HMAC/AES 签名与加密根密钥；只写一次，之后不可见）
+# Master key (HMAC/AES root; write-only, never readable again)
 printf '%s' "$(openssl rand -hex 32)" | npx wrangler secret put NEXUS_MASTER_SECRET
-# 可选：固定 MCP token（不设则首次访问自动生成并存 DO）
+# Optional: fixed MCP token (auto-generated in the DO if omitted)
 printf '%s' "$(openssl rand -hex 32)" | npx wrangler secret put MCP_ACCESS_TOKEN
-# PUBLIC_URL 由 deploy.sh 从 .env.local 写成 secret
-npx wrangler deploy
-bash scripts/init-admin.sh https://your-domain.example
+# PUBLIC_URL is read from .env.local by deploy.sh and passed with --var
+npx wrangler deploy --var "PUBLIC_URL:https://your-domain.example"
+bash scripts/init-admin.sh
 ```
 
-> 忘记密码：Workers 版没有「主机内恢复命令」。确需重置只能删除该 Worker（会清空全部 DO 数据）后重新部署并初始化。
+> Password recovery: the Workers edition has no on-host recovery command. Resetting requires deleting the Worker (which wipes all DO data), redeploying, and initializing again.
 
-## 使用
+## Usage
 
-1. 打开 `https://<your-worker>`，用管理员账号登录。
-   - 首次需本地初始化管理员（在 Worker 上通过 loopback 调 `/v1/admin/init`，或通过 `wrangler secret` + 初始化端点——见下）。
-2. 设置 → 系统与节点 → 创建配对码。
-3. 在 AgentDock 节点上执行 `agentdock nexus pair --endpoint https://<your-worker> --code <code>`。
-4. AI 客户端接入 MCP：`https://<your-worker>/mcp`，用 MCP Access Token（Bearer）或 OAuth。
+1. Open `https://<your-worker>` and sign in with the administrator account.
+   - The first admin is created through `POST /v1/admin/init` (bootstrap secret or loopback during development).
+2. Settings → System & nodes → create a pairing code.
+3. On the AgentDock node: `agentdock nexus pair --endpoint https://<your-worker> --code <code>`.
+4. Connect an AI client to MCP at `https://<your-worker>/mcp` using a Bearer MCP Access Token or OAuth.
 
-MCP 工具：`agentdock_context`、`recall_search`、`workflow_template_manage`、`private_note_manage`，以及节点透传工具（带 `node_id` 参数，经 WebSocket 路由）。
+MCP tools: `agentdock_context`, `recall_search`, `workflow_template_manage`, `private_note_manage`, plus node tools projected from each connected node (routed with `node_id` over the node WebSocket).
 
-## 与原版的差异（已知取舍）
+## Differences from the Go edition (known trade-offs)
 
-- **密码哈希**：PBKDF2-SHA256(100k，workerd 上限) 替代 Argon2id（Workers 无 Argon2），格式标注算法便于迁移。
-- **存储**：全部落 Durable Object SQLite，无文件系统/R2（大向量 blob 在 P8 可加 R2）。
-- **加密备份**：WebCrypto AES-GCM 替代 age/X25519（Workers 无 age）。
-- **Artifact**：完整签名 + 分块 + SHA 校验；单文件上限 512MB（Workers 响应流限制）。
-- **Web UI**：复用原版编译产物（`public/`），未重写前端。
-- **OAuth**：完整 DCR + PKCE S256 + refresh rotation + 重放检测。
-- **会话/审计迁移**：全新部署从空库开始，不兼容旧 Go 库的数据文件。
+- **Password hashing**: PBKDF2-SHA256 (100k iterations, workerd's hard cap) instead of argon2id; the algorithm is encoded in the hash format for future migration.
+- **Storage**: everything lives in Durable Object SQLite; no filesystem or R2 (R2 can be added later for oversized vector blobs).
+- **Encrypted backups**: WebCrypto AES-GCM instead of age/X25519.
+- **Artifacts**: signed URLs, chunked reads, SHA verification; 512 MB per-file cap due to Workers response limits.
+- **Web UI**: the original compiled frontend is reused (`public/`); API shapes follow the fields it actually reads.
+- **OAuth**: full DCR + PKCE S256 + refresh rotation + replay detection.
+- **Session/audit migration**: fresh deployments start from an empty database; legacy Go data files are not imported.
 
-## 首次部署与初始化
+## First deployment and initialization
 
-部署地址不写进仓库：把公开域名填到本地 `.env.local`（参考 `.env.example`，已被 git 忽略），然后：
+The public origin is never written into the repository. Put it in `.env.local` (see `.env.example`, git-ignored), then:
 
 ```bash
 bash scripts/deploy.sh
 ```
 
-需要设置/轮换的 secrets：`NEXUS_MASTER_SECRET`（deploy.sh 自动生成并保留）、`PUBLIC_URL`（deploy.sh 从 `.env.local` 写入）、可选的 `MCP_ACCESS_TOKEN`；一次性 `NEXUS_ADMIN_BOOTSTRAP` 只在初始化期间存在，成功后由 `init-admin.sh` 删除。
+Secrets: `NEXUS_MASTER_SECRET` (generated once by `deploy.sh`), `MCP_ACCESS_TOKEN` (optional); the one-time `NEXUS_ADMIN_BOOTSTRAP` exists only during initialization and is deleted afterwards. `PUBLIC_URL` is passed to each deployment with `--var`.
 
-单独初始化管理员（密码本地输入，不经过任何第三方）：
+Initialize the administrator separately (credentials are entered locally, never sent to a third party):
 
 ```bash
 bash scripts/init-admin.sh
 ```
 
-脚本会：检查状态 → 输入或自动生成 bootstrap → 写入 Cloudflare secret → 设置账号密码 → 调 `/v1/admin/init` → 验证登录 → 删除 bootstrap secret。
+The script checks status → asks for or generates a bootstrap token → writes the Cloudflare secret → prompts for the account and password → calls `/v1/admin/init` → verifies login → deletes the bootstrap secret.
 
-> Workers 没有「主机」：初始化走 `/v1/admin/init`，不要在本机找 `admin init` 命令。
+> Workers has no "host": initialization goes through `/v1/admin/init`; there is no local `admin init` command to look for.
 
-## 验证状态
+## Verification status
 
-typecheck ✅ · **76 测试全绿（16 个测试文件）** · `npm run verify:phases` 13/13 项独立通过 · wrangler dry-run ✅ · 真实部署且**线上闭环实测**：initialized=true、admin=<admin> 登录 HTTP 200、session 有效、`/v1/system/status` ok。
-真实节点闭环（本地 wrangler dev + AgentDock core）：pair 201 → WS 握手 → tool.call → runtime.request 全部跑通，详见 PROGRESS.md「产品级闭环推进」。
+typecheck ✅ · **76 tests green (16 files)** · `npm run verify:phases` 13/13 · `wrangler deploy --dry-run` ✅ · deployed and verified online: initialized=true, admin login HTTP 200, valid session, `/v1/system/status` ok.
+Real-node loop (wrangler dev + AgentDock core): pair 201 → WebSocket handshake → tool.call → runtime.request all pass. See PROGRESS.md.
 
-线上踩坑已记录：PBKDF2 线上硬上限 100000（本地 600k 通过但线上 500，见 DECISIONS D6）；前端误导文案已修正；pair 必须 201 与 alarm 误杀见 DECISIONS D14。
+Known online pitfalls: workerd's PBKDF2 cap of 100000 (D6); misleading frontend copy (D11/D15); pairing must return 201 and the alarm must not kill healthy sockets (D14).
