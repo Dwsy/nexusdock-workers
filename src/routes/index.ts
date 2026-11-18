@@ -1,8 +1,8 @@
 import { json, errorBody, AppError } from "../lib/errors";
 import { newID } from "../lib/util";
+import { nexusIdentityHeaders } from "../lib/protocol";
 import type { Env, ControlDO } from "../do/ControlDO";
 import {
-  cookieValue,
   requireSession,
   requireFullSession,
   requireCsrf,
@@ -11,6 +11,14 @@ import {
   sessionCookieHeader,
   clearCookieHeader,
 } from "./auth";
+import { handleMcpHttp } from "./mcp-http";
+import { handleMcpOAuthCallback } from "./oauth-callback";
+import { handleOAuthRoute } from "./oauth";
+import { handleArtifactSign, handleArtifactDownload } from "./artifacts";
+import { handleAiRoute } from "./ai";
+import { handleEvolutionRoute } from "./evolution";
+import { handleRecallRoute } from "./recall-http";
+import { handleRuntimeRoute } from "./runtime";
 
 export async function handleRequest(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
@@ -45,90 +53,25 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
 
     // ---- P4: MCP Streamable HTTP + discovery --------------------------------
     if (path === "/mcp") {
-      const { handleMcpHttp } = await import("./mcp-http");
       return withHeaders(await handleMcpHttp(request, env, control, requestId), requestId);
     }
-    if (path === "/.well-known/oauth-authorization-server" && method === "GET") {
-      const origin = url.origin;
-      return withHeaders(json({
-        issuer: origin,
-        authorization_endpoint: origin + "/oauth/authorize",
-        token_endpoint: origin + "/oauth/token",
-        registration_endpoint: origin + "/register",
-        response_types_supported: ["code"],
-        grant_types_supported: ["authorization_code", "refresh_token"],
-        code_challenge_methods_supported: ["S256"],
-        scopes_supported: ["mcp"],
-      }), requestId);
+    if (path === "/mcp/manual" || path === "/mcp/manual/") {
+      return withHeaders(await handleMcpHttp(request, env, control, requestId, { manual: true }), requestId);
     }
-    if (path === "/.well-known/oauth-protected-resource/mcp" && method === "GET") {
-      return withHeaders(json({
-        resource: url.origin + "/mcp",
-        authorization_servers: [url.origin],
-        bearer_methods_supported: ["header"],
-      }), requestId);
+    const manualNodeMatch = /^\/mcp\/manual\/nodes\/([^/]+)\/?$/.exec(path);
+    if (manualNodeMatch) {
+      const pinnedNodeId = decodeURIComponent(manualNodeMatch[1]);
+      return withHeaders(await handleMcpHttp(request, env, control, requestId, { manual: true, pinnedNodeId }), requestId);
     }
-
-    // ---- P4b: OAuth 2.0 for MCP ---------------------------------------------
-    if (path === "/register" && method === "POST") {
-      const body = await readJson(request);
-      const result = await control.oauthRegister({ client_name: body.client_name as string | undefined, redirect_uris: (body.redirect_uris as string[]) ?? [] }) as unknown as Record<string, unknown>;
-      control.setOAuthIssuer(url.origin);
-      return withHeaders(json({ ...result, client_id_issued_at: Math.floor(Date.now() / 1000) }), requestId);
+    // Remote MCP OAuth browser callback: forward the one-shot code/state to the node.
+    if (path.startsWith("/oauth/mcp/nodes/") && path.endsWith("/callback") && method === "GET") {
+      return withHeaders(await handleMcpOAuthCallback(request, env, control, requestId), requestId);
     }
-
-    if (path === "/oauth/authorize" && method === "GET") {
-      // Must be logged in as admin to approve.
-      await requireFullSession(request, control);
-      const clientId = url.searchParams.get("client_id") ?? "";
-      const redirectUri = url.searchParams.get("redirect_uri") ?? "";
-      const challenge = url.searchParams.get("code_challenge") ?? "";
-      const resource = url.searchParams.get("resource") ?? url.origin + "/mcp";
-      const csrf = await control.csrfToken(cookieValue(request, "nexus_session"));
-      const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
-      const html = `<!doctype html><html><head><meta charset="utf-8"><title>Authorize</title></head><body>
-        <h2>Authorize MCP client</h2><p>Client: ${esc(clientId)}</p>
-        <form method="post" action="/oauth/authorize">
-          <input type="hidden" name="client_id" value="${esc(clientId)}">
-          <input type="hidden" name="redirect_uri" value="${esc(redirectUri)}">
-          <input type="hidden" name="code_challenge" value="${esc(challenge)}">
-          <input type="hidden" name="resource" value="${esc(resource)}">
-          <input type="hidden" name="csrf_token" value="${esc(csrf)}">
-          <button type="submit" name="decision" value="allow">Allow</button>
-          <button type="submit" name="decision" value="deny">Deny</button>
-        </form></body></html>`;
-      return new Response(html, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", "X-Request-Id": requestId, "Cache-Control": "no-store" } });
-    }
-
-    if (path === "/oauth/authorize" && method === "POST") {
-      const ar = await requireFullSession(request, control);
-      await requireCsrf(request, control, ar);
-      const form = new URLSearchParams(await request.text());
-      if (form.get("decision") !== "allow") throw new AppError("ACCESS_DENIED", "authorization denied", 403);
-      const result = await control.oauthAuthorize({
-        client_id: form.get("client_id") ?? "",
-        redirect_uri: form.get("redirect_uri") ?? "",
-        code_challenge: form.get("code_challenge") ?? "",
-        resource: form.get("resource") ?? "",
-        userId: ar.session.userId,
-      });
-      const sep = result.redirect_uri.includes("?") ? "&" : "?";
-      return new Response(null, { status: 302, headers: { Location: `${result.redirect_uri}${sep}code=${encodeURIComponent(result.code)}&state=${encodeURIComponent(form.get("state") ?? "")}`, "X-Request-Id": requestId } });
-    }
-
-    if (path === "/oauth/token" && method === "POST") {
-      const body = await readJson(request);
-      const result = await control.oauthToken({
-        grant_type: String(body.grant_type ?? ""),
-        code: body.code as string | undefined,
-        refresh_token: body.refresh_token as string | undefined,
-        client_id: String(body.client_id ?? ""),
-        redirect_uri: body.redirect_uri as string | undefined,
-        code_verifier: body.code_verifier as string | undefined,
-        resource: body.resource as string | undefined,
-      });
-      const out = result as unknown as Record<string, unknown>;
-      return withHeaders(json({ ...out, scope: out.scope ?? "mcp" }), requestId, "no-store");
+    // ---- P4 OAuth 2.0 for MCP: discovery, DCR, authorize, token --------------
+    if (path.startsWith("/.well-known/") || path === "/register"
+      || path === "/oauth/authorize" || path === "/oauth/token") {
+      const handled = await handleOAuthRoute(request, env, control, path);
+      if (handled) return withHeaders(handled, requestId);
     }
 
     // ---- P1: Authentication --------------------------------------------------
@@ -152,9 +95,7 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
         },
       );
       const secure = new URL(request.url).protocol === "https:";
-      const session = { ...result.session, csrf_token: await control.csrfToken(result.token) };
-      delete (session as { csrfSalt?: string }).csrfSalt;
-      const res = json({ ok: true, session });
+      const res = json({ ok: true, session: result.session });
       res.headers.set("Set-Cookie", sessionCookieHeader(result.token, !!body.remember_me, secure));
       control.audit("auth.login", "user", result.session.userId, "session", result.session.id, "success");
       return withHeaders(res, requestId);
@@ -162,9 +103,8 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
 
     if (path === "/v1/auth/session" && method === "GET") {
       const ar = await requireSession(request, control);
-      const session = { ...ar.session, csrf_token: await control.csrfToken(ar.sessionToken) };
-      delete (session as { csrfSalt?: string }).csrfSalt;
-      return withHeaders(json({ ok: true, session }), requestId);
+      const { csrfSalt: _salt, csrfToken, ...rest } = ar.session;
+      return withHeaders(json({ ok: true, session: { ...rest, csrf_token: csrfToken } }), requestId);
     }
 
     if (path === "/v1/auth/csrf" && method === "GET") {
@@ -305,7 +245,7 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
 
     const nodeMatch = /^\/v1\/runtime\/nodes\/([^/]+)$/.exec(path);
     if (nodeMatch) {
-      await requireFullSession(request, control);
+      const ar = await requireFullSession(request, control);
       const nodeId = decodeURIComponent(nodeMatch[1]);
       if (method === "GET") {
         const node = await control.getNode(nodeId);
@@ -313,13 +253,13 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
         return withHeaders(json({ ok: true, node }), requestId);
       }
       if (method === "PATCH") {
-        await requireCsrf(request, control, await requireSession(request, control));
+        await requireCsrf(request, control, ar);
         const body = await readJson(request);
         const node = await control.updateNode(nodeId, { name: body.name as string | undefined, enabled: body.enabled as boolean | undefined });
         return withHeaders(json({ ok: true, node }), requestId);
       }
       if (method === "DELETE") {
-        await requireCsrf(request, control, await requireSession(request, control));
+        await requireCsrf(request, control, ar);
         await control.deleteNode(nodeId);
         return withHeaders(json({ ok: true }), requestId);
       }
@@ -327,34 +267,36 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
 
     // P6: Artifact signed URLs + public download.
     if (path === "/v1/artifacts/sign" && method === "POST") {
-      const { handleArtifactSign } = await import("./artifacts");
       return withHeaders(await handleArtifactSign(request, control, env.PUBLIC_URL || url.origin), requestId);
     }
     const artifactMatch = /^\/artifacts\/public\/([^/]+)\/([^/]+)\/(.+)$/.exec(path);
     if (artifactMatch && (method === "GET" || method === "HEAD")) {
-      const { handleArtifactDownload } = await import("./artifacts");
       return withHeaders(await handleArtifactDownload(request, env, control,
         decodeURIComponent(artifactMatch[1]), decodeURIComponent(artifactMatch[2]), decodeURIComponent(artifactMatch[3])), requestId);
     }
 
     // P5: shared data plane — Recall / Workflow / private notes / lifecycle.
     // P8: AI settings + embedding status.
-    if (path === "/v1/settings/ai" || path === "/v1/embeddings/status" || path === "/v1/embeddings/search") {
-      const { handleAiRoute } = await import("./ai");
+    if (path === "/v1/settings/ai" || path === "/v1/settings/ai/test/embedding" || path === "/v1/settings/ai/test/stage3"
+      || path === "/v1/embeddings/status" || path === "/v1/embeddings/search" || path === "/v1/embeddings/reindex") {
       const handled = await handleAiRoute(request, control, path);
+      if (handled) return withHeaders(handled, requestId);
+    }
+
+    // Admin: evolution lifecycle browser (read-only record list/detail).
+    if (path.startsWith("/v1/evolution/lifecycle")) {
+      const handled = await handleEvolutionRoute(request, env, control, path);
       if (handled) return withHeaders(handled, requestId);
     }
 
     if (path.startsWith("/v1/recall") || path.startsWith("/v1/workflow-templates") ||
         path.startsWith("/v1/private-notes") || path.startsWith("/internal/recall/")) {
-      const { handleRecallRoute } = await import("./recall-http");
       const handled = await handleRecallRoute(request, env, control, path);
       if (handled) return withHeaders(handled, requestId);
     }
 
     // Admin: runtime proxy -> node (tasks/skills/mcp/overview/diagnostics/evolve).
     if (path.startsWith("/v1/runtime/nodes/")) {
-      const { handleRuntimeRoute } = await import("./runtime");
       const proxied = await handleRuntimeRoute(request, env, control, path);
       if (proxied) return withHeaders(proxied, requestId);
     }
@@ -440,11 +382,11 @@ function clientIpKey(request: Request): string | undefined {
   return ip || undefined;
 }
 
-function withHeaders(res: Response, requestId: string, cacheControl?: string): Response {
-  const h = new Headers(res.headers);
+function applySecurityHeaders(h: Headers, requestId: string, cacheControl?: string): void {
   h.set("X-Request-Id", requestId);
   h.set("X-Content-Type-Options", "nosniff");
-  h.set("Referrer-Policy", "no-referrer");
+  // Explicit route policies (e.g. the OAuth consent form) must survive.
+  if (!h.has("Referrer-Policy")) h.set("Referrer-Policy", "no-referrer");
   h.set("X-Frame-Options", "DENY");
   if (!h.has("Content-Security-Policy")) {
     h.set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'");
@@ -452,6 +394,19 @@ function withHeaders(res: Response, requestId: string, cacheControl?: string): R
   h.set("Cross-Origin-Opener-Policy", "same-origin");
   h.set("Cross-Origin-Resource-Policy", "same-origin");
   h.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  for (const [k, v] of Object.entries(nexusIdentityHeaders())) {
+    h.set(k, v);
+  }
   if (cacheControl) h.set("Cache-Control", cacheControl);
-  return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
+}
+
+function withHeaders(res: Response, requestId: string, cacheControl?: string): Response {
+  try {
+    applySecurityHeaders(res.headers, requestId, cacheControl);
+    return res;
+  } catch {
+    const h = new Headers(res.headers);
+    applySecurityHeaders(h, requestId, cacheControl);
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
+  }
 }

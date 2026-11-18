@@ -98,7 +98,7 @@ it("workflow publish/list/match/retire + immutable version", async () => {
 it("private notes: metadata search never leaks body", async () => {
   const w = await call("/v1/private-notes/write", {
     method: "POST", headers: writeHeaders(),
-    body: JSON.stringify({ path: "secret.md", content: "---\ntitle: API Keys\nsummary: prod credentials\ntags: secret\n---\nSUPER_SECRET_BODY_12345" }),
+    body: JSON.stringify({ path: "secret.md", content: "---\ntitle: API Keys\nsummary: prod credentials\ntags: secret\n---\nSUPER_SECRET_BODY_12345", confirmed: true }),
   });
   expect(w.status).toBe(200);
   const s = await call("/v1/private-notes/search", { method: "POST", headers: writeHeaders(), body: JSON.stringify({ query: "API" }) });

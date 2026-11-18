@@ -2,7 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { Env, ControlDO } from "./ControlDO";
 import { PROTOCOL_VERSION, MSG, HEARTBEAT_MS, READ_TIMEOUT_MS, INVOKE_TIMEOUT_MS } from "../lib/constants";
 import { newID } from "../lib/util";
-import type { Message, RemoteError } from "../lib/protocol";
+import { nodeReady, nexusIdentityHeaders, type Message, type RemoteError } from "../lib/protocol";
 import { AppError } from "../lib/errors";
 import { economyFromEnv, type EconomyConfig } from "../lib/economy";
 
@@ -79,11 +79,8 @@ export class NodeDO extends DurableObject<Env> {
    * per message (that was the -90% saving); the alarm only needs to run once per
    * window and reads lastSeenAt to decide whether the peer is actually dead.
    */
-  private markSeen(ws: WebSocket): void {
-    const meta = ws.deserializeAttachment() as AttachedMeta | null;
-    if (!meta) return;
-    const now = Date.now();
-    meta.lastSeenAt = now;
+  private markSeen(ws: WebSocket, meta: AttachedMeta): void {
+    meta.lastSeenAt = Date.now();
     ws.serializeAttachment(meta);
     if (!this.getEconomy().enabled) this.armAlarm().catch(() => {});
   }
@@ -122,7 +119,7 @@ export class NodeDO extends DurableObject<Env> {
     const client = pair[0];
     const server = pair[1];
     await this.attach(server, nodeId);
-    return new Response(null, { status: 101, webSocket: client });
+    return new Response(null, { status: 101, webSocket: client, headers: nexusIdentityHeaders() });
   }
 
   /** Called by the Worker after validating the device token. Takes the server socket. */
@@ -164,11 +161,10 @@ export class NodeDO extends DurableObject<Env> {
       ws.close(1007, "invalid json");
       return;
     }
-    this.markSeen(ws);
+    this.markSeen(ws, meta);
 
     // Handshake must be the first frame. Attachment stores handshake state.
-    const state = (ws.deserializeAttachment() as AttachedMeta & { ready?: boolean })!;
-    if (!state.ready) {
+    if (!meta.ready) {
       if (msg.type !== MSG.NODE_HELLO || !msg.hello || msg.protocol_version !== PROTOCOL_VERSION || msg.hello.protocol_version !== PROTOCOL_VERSION) {
         ws.close(1008, "expected node.hello v2");
         return;
@@ -191,10 +187,10 @@ export class NodeDO extends DurableObject<Env> {
         ws.close(1008, reason);
         return;
       }
-      state.ready = true;
-      ws.serializeAttachment(state);
+      meta.ready = true;
+      ws.serializeAttachment(meta);
       const publicUrl = this.env.PUBLIC_URL || "";
-      ws.send(JSON.stringify({ type: MSG.NODE_READY, protocol_version: PROTOCOL_VERSION, heartbeat_ms: HEARTBEAT_MS, public_url: publicUrl }));
+      ws.send(JSON.stringify(nodeReady(HEARTBEAT_MS, publicUrl)));
       return;
     }
 

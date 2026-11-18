@@ -1,5 +1,6 @@
 import type { Env, ControlDO, SessionView } from "../do/ControlDO";
 import { AppError } from "../lib/errors";
+import { constantTimeEqual } from "../lib/util";
 
 export const SESSION_COOKIE = "nexus_session";
 
@@ -64,7 +65,10 @@ export async function requireCsrf(request: Request, control: DurableObjectStub<C
     if (origin !== expected) throw new AppError("CSRF_FAILED", "origin mismatch", 403);
   }
   const presented = request.headers.get("X-CSRF-Token") ?? "";
-  const valid = await control.verifyCsrf(ar.sessionToken, presented);
+  if (!presented) throw new AppError("CSRF_FAILED", "invalid csrf token", 403);
+  const valid = ar.session.csrfToken
+    ? constantTimeEqual(ar.session.csrfToken, presented)
+    : await control.verifyCsrf(ar.sessionToken, presented);
   if (!valid) throw new AppError("CSRF_FAILED", "invalid csrf token", 403);
 }
 

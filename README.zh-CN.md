@@ -62,7 +62,7 @@ bash scripts/init-admin.sh
 3. 在 AgentDock 节点上执行 `agentdock nexus pair --endpoint https://<your-worker> --code <code>`。
 4. AI 客户端接入 MCP：`https://<your-worker>/mcp`，用 MCP Access Token（Bearer）或 OAuth。
 
-MCP 工具：`agentdock_context`、`recall_search`、`workflow_template_manage`、`private_note_manage`，以及各节点上报的透传工具（带 `node_id` 参数，经 WebSocket 路由）。
+MCP 工具：`agentdock-protocol/mcpcontract` 的 8 个 canonical 工具——`agentdock_context`、`workspace_context`、`recall_search`、`recall_read`、`recall_write`、`recall_maintain`、`private_note_manage`、`workflow_template_manage`——以及各节点上报的透传工具（带 `node_id` 参数，经 WebSocket 路由）。`workspace_context` 由节点提供，Nexus 按自己的输入契约重发布。`mcp_apps_enabled` 打开时同时提供 `ui://agentdock/*` MCP App 资源。
 
 ## 与原版的差异（已知取舍）
 

@@ -1,7 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
 import { CONTROL_SCHEMA, splitStatements } from "../lib/schema";
 import {
+  CONTRACT_VERSION,
+  PROTOCOL_VERSION,
   SCHEMA_VERSION,
+  SERVER_EDITION,
+  SERVER_VERSION,
   SESSION_IDLE_MS,
   SESSION_ABSOLUTE_MS,
   SESSION_REMEMBER_IDLE_MS,
@@ -9,9 +13,19 @@ import {
   PAIRING_TTL_MS,
 } from "../lib/constants";
 import { nowISO, iso, sha256Hex, constantTimeEqual, newID, base64url, hexToBytes } from "../lib/util";
-import { hashPassword, verifyPassword, dummyPasswordHash, generateToken, hmacHex } from "../lib/crypto";
+import {
+  hashPassword,
+  verifyPassword,
+  dummyPasswordHash,
+  generateToken,
+  hmacHex,
+  encryptBackup,
+  decryptBackup,
+} from "../lib/crypto";
 import { AppError } from "../lib/errors";
-import { economyFromEnv } from "../lib/economy";
+import { equivalentResourceUri, isAllowedMcpResource } from "../lib/oauth";
+import { economyFromEnv, estimateDailyWritesPerNode, type EconomyConfig } from "../lib/economy";
+import { nexusServerMeta } from "../lib/protocol";
 import type { NodeDO } from "./NodeDO";
 import type { RecallDO } from "./RecallDO";
 
@@ -56,6 +70,19 @@ function withNodeCapabilities(row: Record<string, unknown>): Record<string, unkn
  */
 export class ControlDO extends DurableObject<Env> {
   private sql = this.ctx.storage.sql;
+  private schemaReady = false;
+  private cachedMasterSecret: { source: string; bytes: Uint8Array } | null = null;
+  private cachedMcpToken: string | null = null;
+  private cachedMcpAppsEnabled: boolean | null = null;
+  private cachedEconomy: { key: string; cfg: EconomyConfig } | null = null;
+
+  private getEconomy(): EconomyConfig {
+    const key = `${this.env.ECONOMY_MODE ?? ""}|${this.env.ECONOMY_ALARM_WINDOW_MS ?? ""}|${this.env.ECONOMY_TOUCH_MS ?? ""}|${this.env.ECONOMY_AUDIT ?? ""}`;
+    if (this.cachedEconomy && this.cachedEconomy.key === key) return this.cachedEconomy.cfg;
+    const cfg = economyFromEnv(this.env as unknown as Record<string, unknown>);
+    this.cachedEconomy = { key, cfg };
+    return cfg;
+  }
 
   private buildSchema(): void {
     for (const stmt of splitStatements(CONTROL_SCHEMA)) {
@@ -87,19 +114,23 @@ export class ControlDO extends DurableObject<Env> {
   }
 
   async initialize(): Promise<{ schemaVersion: number; initialized: boolean }> {
-    if (this.schemaVersion() === SCHEMA_VERSION) {
+    if (this.schemaReady || this.schemaVersion() === SCHEMA_VERSION) {
+      this.schemaReady = true;
       return { schemaVersion: SCHEMA_VERSION, initialized: false };
     }
     // Fresh install (Workers has no legacy DB to migrate). Build all tables.
     await this.ctx.storage.transaction(async () => this.buildSchema());
+    this.schemaReady = true;
     return { schemaVersion: SCHEMA_VERSION, initialized: true };
   }
 
   /** Ensure the schema exists (idempotent), called at the start of every RPC surface. */
   ensure(): void {
+    if (this.schemaReady) return;
     if (this.schemaVersion() !== SCHEMA_VERSION) {
       this.buildSchema();
     }
+    this.schemaReady = true;
   }
 
   // ---- health / system status ------------------------------------------------
@@ -123,8 +154,7 @@ export class ControlDO extends DurableObject<Env> {
   /** 资源用量评估：当前 economy 配置 + 每节点每日写入估算。 */
   async usageReport(): Promise<Record<string, unknown>> {
     this.ensure();
-    const eco = economyFromEnv(this.env as unknown as Record<string, unknown>);
-    const { estimateDailyWritesPerNode } = await import("../lib/economy");
+    const eco = this.getEconomy();
     const estimate = estimateDailyWritesPerNode(eco);
     return {
       economy: eco,
@@ -144,10 +174,7 @@ export class ControlDO extends DurableObject<Env> {
        VALUES(?,?,?,?,?,?,?)`,
       nowISO(), entry.requestId, entry.method, entry.path, entry.code, entry.status, entry.message.slice(0, 500),
     );
-    const row = this.sql.exec("SELECT COUNT(*) AS n FROM ops_errors").toArray() as { n: number }[];
-    if ((row[0]?.n ?? 0) > 100) {
-      this.sql.exec("DELETE FROM ops_errors WHERE id NOT IN (SELECT id FROM ops_errors ORDER BY id DESC LIMIT 100)");
-    }
+    this.sql.exec("DELETE FROM ops_errors WHERE id <= (SELECT id FROM ops_errors ORDER BY id DESC LIMIT 1 OFFSET 100)");
   }
 
   /**
@@ -157,8 +184,7 @@ export class ControlDO extends DurableObject<Env> {
    */
   async opsReport(): Promise<Record<string, unknown>> {
     this.ensure();
-    const eco = economyFromEnv(this.env as unknown as Record<string, unknown>);
-    const { estimateDailyWritesPerNode } = await import("../lib/economy");
+    const eco = this.getEconomy();
     const perNode = estimateDailyWritesPerNode(eco);
     const nodes = this.sql
       .exec(
@@ -197,15 +223,17 @@ export class ControlDO extends DurableObject<Env> {
     this.ensure();
     let integrity = "ok";
     try {
-      const r = this.sql.exec("PRAGMA quick_check").toArray() as { quick_check: string }[];
-      integrity = r[0]?.quick_check ?? "ok";
+      this.sql.exec("SELECT 1").toArray();
     } catch (e) {
       integrity = e instanceof Error ? e.message : "error";
     }
     return {
       ok: integrity === "ok",
       service: "nexusdock",
-      version: "0.1.0-workers",
+      edition: SERVER_EDITION,
+      version: SERVER_VERSION,
+      protocol_version: PROTOCOL_VERSION,
+      contract_version: CONTRACT_VERSION,
       database: integrity,
       schema_version: SCHEMA_VERSION,
     };
@@ -240,17 +268,27 @@ export class ControlDO extends DurableObject<Env> {
   async masterSecret(): Promise<Uint8Array> {
     this.ensure();
     if (this.env.NEXUS_MASTER_SECRET) {
-      return new TextEncoder().encode(this.env.NEXUS_MASTER_SECRET);
+      const source = "env:" + this.env.NEXUS_MASTER_SECRET;
+      if (this.cachedMasterSecret?.source === source) return this.cachedMasterSecret.bytes;
+      const bytes = new TextEncoder().encode(this.env.NEXUS_MASTER_SECRET);
+      this.cachedMasterSecret = { source, bytes };
+      return bytes;
     }
+    if (this.cachedMasterSecret?.source === "db") return this.cachedMasterSecret.bytes;
     const rows = this.sql
       .exec("SELECT value FROM app_meta WHERE key = 'master_secret'")
       .toArray() as { value: string }[];
-    if (rows.length > 0) return hexToBytes(rows[0].value);
+    if (rows.length > 0) {
+      const bytes = hexToBytes(rows[0].value);
+      this.cachedMasterSecret = { source: "db", bytes };
+      return bytes;
+    }
     const bytes = crypto.getRandomValues(new Uint8Array(32));
     this.sql.exec(
       "INSERT INTO app_meta(key, value) VALUES('master_secret', ?)",
       bytesToHex(bytes),
     );
+    this.cachedMasterSecret = { source: "db", bytes };
     return bytes;
   }
 
@@ -352,6 +390,7 @@ export class ControlDO extends DurableObject<Env> {
       (opts.ipPrefix ?? "").slice(0, 64), (opts.userAgent ?? "").slice(0, 200),
       iso(now), iso(now), iso(now + idleMs), iso(now + absMs),
     );
+    const csrfToken = await hmacHex(await this.masterSecret(), `${token}|${csrfSalt}|csrf`);
 
     return {
       token,
@@ -364,6 +403,7 @@ export class ControlDO extends DurableObject<Env> {
         rememberMe: remember,
         idleExpiresAt: iso(now + idleMs),
         absoluteExpiresAt: iso(now + absMs),
+        csrf_token: csrfToken,
       },
     };
   }
@@ -396,11 +436,13 @@ export class ControlDO extends DurableObject<Env> {
       const newIdle = Math.min(now + SESSION_IDLE_MS, Date.parse(s.absolute_expires_at));
       this.sql.exec("UPDATE user_sessions SET last_seen_at = ?, idle_expires_at = ? WHERE id = ?", iso(now), iso(newIdle), s.id);
     }
+    const csrfToken = await hmacHex(await this.masterSecret(), `${token}|${s.csrf_salt}|csrf`);
     return {
       id: s.id,
       userId: s.user_id,
       username: s.username,
       csrfSalt: s.csrf_salt,
+      csrfToken,
       mustChangePassword: s.must_change_password === 1,
     };
   }
@@ -460,10 +502,14 @@ export class ControlDO extends DurableObject<Env> {
 
   async listSessions(): Promise<Record<string, unknown>[]> {
     this.ensure();
+    const now = nowISO();
     return this.sql
       .exec(
         `SELECT id, ip_prefix, user_agent_summary, created_at, last_seen_at, idle_expires_at, absolute_expires_at
-         FROM user_sessions WHERE revoked_at IS NULL ORDER BY created_at DESC`,
+         FROM user_sessions
+         WHERE revoked_at IS NULL AND idle_expires_at > ? AND absolute_expires_at > ?
+         ORDER BY created_at DESC`,
+        now, now,
       )
       .toArray();
   }
@@ -549,7 +595,7 @@ export class ControlDO extends DurableObject<Env> {
   audit(action: string, actorType: string, actorId: string, objectType: string, objectId: string, result: string, metadata: Record<string, unknown> = {}): void {
     this.ensure();
     // 节省模式默认关闭审计写入（每次 INSERT 都算 rows written）。
-    const eco = economyFromEnv(this.env as unknown as Record<string, unknown>);
+    const eco = this.getEconomy();
     if (eco.enabled && !eco.auditEnabled) return;
     this.sql.exec(
       `INSERT INTO audit_events(id, occurred_at, actor_type, actor_id, action, object_type, object_id, result, metadata_json)
@@ -576,7 +622,6 @@ export class ControlDO extends DurableObject<Env> {
     this.ensure();
     const current: any = await this.getAiSettings();
     const master = await this.masterSecret();
-    const enc = async (v: string) => (await import("../lib/crypto")).encryptBackup(master, "ai-settings", v);
 
     for (const kind of ["embedding", "stage3"] as const) {
       const patch = input[kind];
@@ -589,7 +634,7 @@ export class ControlDO extends DurableObject<Env> {
       if (kind === "stage3" && typeof patch.interval_minutes === "number") section.interval_minutes = Math.max(60, Math.min(10080, patch.interval_minutes));
       const keyAction = patch.api_key?.action as string | undefined;
       if (keyAction === "replace" && typeof patch.api_key.value === "string" && patch.api_key.value) {
-        section.key_ciphertext = await enc(patch.api_key.value);
+        section.key_ciphertext = await encryptBackup(master, "ai-settings", patch.api_key.value);
         section.has_key = true;
       } else if (keyAction === "clear") {
         section.key_ciphertext = "";
@@ -609,10 +654,24 @@ export class ControlDO extends DurableObject<Env> {
     let apiKey: string | undefined;
     if (e.key_ciphertext) {
       try {
-        apiKey = await (await import("../lib/crypto")).decryptBackup(await this.masterSecret(), "ai-settings", e.key_ciphertext);
+        apiKey = await decryptBackup(await this.masterSecret(), "ai-settings", e.key_ciphertext);
       } catch { apiKey = undefined; }
     }
     return { enabled: !!e.enabled, endpoint: e.endpoint ?? "", model: e.model ?? "BAAI/bge-m3", apiKey, timeoutMs: (e.timeout_seconds ?? 30) * 1000 };
+  }
+
+  /** Resolve the plaintext stage3 model config (decrypt key) for connection probes. */
+  async stage3Config(): Promise<{ enabled: boolean; endpoint: string; model: string; apiKey?: string; timeoutMs: number }> {
+    this.ensure();
+    const settings: any = await this.getAiSettings();
+    const s = settings.stage3 ?? {};
+    let apiKey: string | undefined;
+    if (s.key_ciphertext) {
+      try {
+        apiKey = await decryptBackup(await this.masterSecret(), "ai-settings", s.key_ciphertext);
+      } catch { apiKey = undefined; }
+    }
+    return { enabled: !!s.enabled, endpoint: s.endpoint ?? "", model: s.model ?? "", apiKey, timeoutMs: (s.timeout_seconds ?? 30) * 1000 };
   }
 
   // =========================================================================
@@ -682,7 +741,16 @@ export class ControlDO extends DurableObject<Env> {
     } catch { return false; }
   }
 
-  /** Verify a client + redirect_uri pair. */
+  /** Verify a client + redirect_uri pair (Go `ClientAllows`). */
+  async oauthClient(clientId: string, redirectUri: string): Promise<{ name: string } | null> {
+    this.ensure();
+    const client = this.getClient(clientId);
+    if (!client) return null;
+    const uris = JSON.parse(String(client.redirect_uris_json)) as string[];
+    if (!uris.includes(redirectUri)) return null;
+    return { name: String(client.client_name ?? "") };
+  }
+
   private getClient(clientId: string): Record<string, unknown> | null {
     const rows = this.sql.exec("SELECT * FROM oauth_clients WHERE id=?", clientId).toArray();
     return rows[0] ?? null;
@@ -699,8 +767,9 @@ export class ControlDO extends DurableObject<Env> {
     if (!uris.includes(input.redirect_uri)) throw new AppError("VALIDATION", "redirect_uri not registered", 400);
     if (!/^[\w-]{43}$/.test(input.code_challenge)) throw new AppError("VALIDATION", "invalid PKCE challenge", 400); // base64url sha256 = 43 chars
     const issuer = this.oauthIssuer();
-    const expectedResource = issuer ? issuer + "/mcp" : input.resource;
-    if (issuer && input.resource !== expectedResource) throw new AppError("VALIDATION", "invalid resource", 400);
+    if (issuer && !isAllowedMcpResource(input.resource, issuer)) {
+      throw new AppError("VALIDATION", "invalid resource", 400);
+    }
 
     const code = newID("code") + "." + base64url(crypto.getRandomValues(new Uint8Array(24)));
     const codeHash = await sha256Hex(code);
@@ -721,7 +790,16 @@ export class ControlDO extends DurableObject<Env> {
   }): Promise<Record<string, unknown>> {
     this.ensure();
     const client = this.getClient(input.client_id);
-    if (!client) throw new AppError("VALIDATION", "unknown client", 400);
+    if (!client) throw new AppError("OAUTH_INVALID_CLIENT", "invalid client", 400);
+
+    // RFC 8707 resource indicator: tokens may be issued for /mcp or /mcp/manual*.
+    const issuer = this.oauthIssuer();
+    if (issuer) {
+      const requested = (input.resource ?? "").trim() || (issuer + "/mcp");
+      if (!isAllowedMcpResource(requested, issuer)) {
+        throw new AppError("OAUTH_INVALID_TARGET", "resource must be the NexusDock MCP endpoint", 400);
+      }
+    }
 
     if (input.grant_type === "authorization_code") {
       if (!input.code || !input.code_verifier) throw new AppError("VALIDATION", "code and code_verifier required", 400);
@@ -734,6 +812,9 @@ export class ControlDO extends DurableObject<Env> {
         throw new AppError("VALIDATION", "invalid authorization code", 400);
       }
       if (input.redirect_uri && input.redirect_uri !== c.redirect_uri) throw new AppError("VALIDATION", "redirect_uri mismatch", 400);
+      if (input.resource && !equivalentResourceUri(input.resource, c.resource)) {
+        throw new AppError("OAUTH_INVALID_TARGET", "resource mismatch", 400);
+      }
       // PKCE S256: base64url(sha256(verifier)) === stored challenge.
       const computed = base64url(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input.code_verifier)).then((b) => new Uint8Array(b)));
       if (!constantTimeEqual(computed, c.code_challenge)) throw new AppError("VALIDATION", "PKCE verification failed", 400);
@@ -783,7 +864,7 @@ export class ControlDO extends DurableObject<Env> {
       };
     }
 
-    throw new AppError("VALIDATION", "unsupported grant_type", 400);
+    throw new AppError("OAUTH_UNSUPPORTED_GRANT", "unsupported grant_type", 400);
   }
 
   private async issueGrant(clientId: string, userId: string, resource: string): Promise<{ id: string; response: Record<string, unknown> }> {
@@ -825,10 +906,15 @@ export class ControlDO extends DurableObject<Env> {
   async mcpToken(): Promise<string> {
     this.ensure();
     if (this.env.MCP_ACCESS_TOKEN) return this.env.MCP_ACCESS_TOKEN;
+    if (this.cachedMcpToken !== null) return this.cachedMcpToken;
     const rows = this.sql.exec("SELECT value FROM app_meta WHERE key = 'mcp_token'").toArray() as { value: string }[];
-    if (rows[0]) return rows[0].value;
+    if (rows[0]) {
+      this.cachedMcpToken = rows[0].value;
+      return rows[0].value;
+    }
     const token = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
     this.sql.exec("INSERT INTO app_meta(key, value) VALUES('mcp_token', ?)", token);
+    this.cachedMcpToken = token;
     return token;
   }
 
@@ -836,6 +922,7 @@ export class ControlDO extends DurableObject<Env> {
     this.ensure();
     const token = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
     this.sql.exec("INSERT INTO app_meta(key, value) VALUES('mcp_token', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", token);
+    this.cachedMcpToken = token;
     return token;
   }
 
@@ -845,14 +932,20 @@ export class ControlDO extends DurableObject<Env> {
     return constantTimeEqual(presented, token);
   }
 
+  async mcpAppsEnabled(): Promise<boolean> {
+    this.ensure();
+    if (this.cachedMcpAppsEnabled !== null) return this.cachedMcpAppsEnabled;
+    const rows = this.sql.exec("SELECT value FROM app_meta WHERE key = 'mcp_apps_enabled'").toArray() as { value: string }[];
+    const enabled = rows[0] ? rows[0].value === "true" : true;
+    this.cachedMcpAppsEnabled = enabled;
+    return enabled;
+  }
+
   /** Settings shown on the UI's MCP access page. */
   async mcpSettings(): Promise<{ token: string; mcp_apps_enabled: boolean }> {
     this.ensure();
-    const rows = this.sql.exec("SELECT value FROM app_meta WHERE key = 'mcp_apps_enabled'").toArray() as { value: string }[];
-    return {
-      token: await this.mcpToken(),
-      mcp_apps_enabled: rows[0] ? rows[0].value === "true" : true,
-    };
+    const [token, mcp_apps_enabled] = await Promise.all([this.mcpToken(), this.mcpAppsEnabled()]);
+    return { token, mcp_apps_enabled };
   }
 
   async updateMcpSettings(enabled: boolean): Promise<{ mcp_apps_enabled: boolean }> {
@@ -861,7 +954,35 @@ export class ControlDO extends DurableObject<Env> {
       "INSERT INTO app_meta(key, value) VALUES('mcp_apps_enabled', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
       enabled ? "true" : "false",
     );
+    this.cachedMcpAppsEnabled = enabled;
     return { mcp_apps_enabled: enabled };
+  }
+
+  /** Authenticate an MCP HTTP request and load mcp_apps_enabled in one DO RPC. */
+  async authenticateMcpRequest(opts: {
+    bearerToken?: string;
+    sessionToken?: string;
+  }): Promise<{ authorized: boolean; session?: { userId: string; username: string }; appsEnabled: boolean }> {
+    this.ensure();
+    const appsEnabled = await this.mcpAppsEnabled();
+    if (opts.bearerToken !== undefined) {
+      if (!opts.bearerToken) return { authorized: false, appsEnabled };
+      if (await this.verifyMcpToken(opts.bearerToken)) {
+        return { authorized: true, appsEnabled };
+      }
+      const oauth = await this.authenticateAccess(opts.bearerToken);
+      if (oauth) {
+        return { authorized: true, session: { userId: oauth.userId, username: "oauth-user" }, appsEnabled };
+      }
+      return { authorized: false, appsEnabled };
+    }
+    if (opts.sessionToken) {
+      const s = await this.getSession(opts.sessionToken);
+      if (s) {
+        return { authorized: true, session: { userId: s.userId, username: s.username }, appsEnabled };
+      }
+    }
+    return { authorized: false, appsEnabled };
   }
 
   // =========================================================================
@@ -871,6 +992,7 @@ export class ControlDO extends DurableObject<Env> {
   /** Admin creates a one-time pairing code (plain returned once; only hash stored). */
   async createPairingCode(ttlMs: number = PAIRING_TTL_MS): Promise<{ code: string; expires_at: string }> {
     this.ensure();
+    this.sql.exec("DELETE FROM agentdock_pairing_codes WHERE expires_at < ?", iso(Date.now() - 86_400_000));
     const raw = crypto.getRandomValues(new Uint8Array(24));
     const code = "pair_" + base64url(raw);
     const codeHash = await sha256Hex(code);
@@ -944,6 +1066,7 @@ export class ControlDO extends DurableObject<Env> {
       },
       device_token: deviceToken,
       connect_path: "/v1/nodes/connect",
+      ...nexusServerMeta(),
     };
   }
 
@@ -974,8 +1097,8 @@ export class ControlDO extends DurableObject<Env> {
   ): Promise<{ ok: true; deviceId: string }> {
     this.ensure();
     const node = this.sql
-      .exec("SELECT id, device_id, enabled FROM agentdock_devices WHERE id = ?", nodeId)
-      .toArray() as unknown as { id: string; device_id: string; enabled: number }[];
+      .exec("SELECT id, device_id, enabled, tool_contract_hash FROM agentdock_devices WHERE id = ?", nodeId)
+      .toArray() as unknown as { id: string; device_id: string; enabled: number; tool_contract_hash: string }[];
     if (!node[0]) throw new AppError("AGENTDOCK_NODE_NOT_FOUND", "node not found", 404);
     if (node[0].enabled !== 1) throw new AppError("NODE_DISABLED", "node disabled", 403);
     if (hello.device_id !== node[0].device_id) {
@@ -984,24 +1107,38 @@ export class ControlDO extends DurableObject<Env> {
     const now = nowISO();
     const caps = normalizeList(hello.capabilities);
     const bridgeCaps = normalizeList(hello.bridge_capabilities);
+    const contractUnchanged = hello.tool_contract_hash !== ""
+      && hello.tool_contract_hash === node[0].tool_contract_hash
+      && this.sql.exec("SELECT 1 FROM agentdock_tool_contracts WHERE node_id = ?", nodeId).toArray().length > 0;
+    const uiJson = JSON.stringify(hello.ui_resources ?? []);
+    const bridgeJson = JSON.stringify(bridgeCaps);
+
     await this.ctx.storage.transaction(async () => {
       this.sql.exec(
         `UPDATE agentdock_devices SET version=?, protocol_version=?, os=?, arch=?, capabilities_json=?, tool_contract_hash=?, last_seen_at=?, updated_at=? WHERE id=?`,
         hello.version, hello.protocol_version, hello.os, hello.arch,
         JSON.stringify(caps), hello.tool_contract_hash, now, now, nodeId,
       );
-      this.sql.exec(
-        "INSERT INTO agentdock_tool_contracts(node_id, descriptors_json, updated_at) VALUES(?,?,?) ON CONFLICT(node_id) DO UPDATE SET descriptors_json=excluded.descriptors_json, updated_at=excluded.updated_at",
-        nodeId, JSON.stringify(hello.tools ?? []), now,
-      );
-      this.sql.exec(
-        "INSERT INTO agentdock_ui_resources(node_id, resources_json, updated_at) VALUES(?,?,?) ON CONFLICT(node_id) DO UPDATE SET resources_json=excluded.resources_json, updated_at=excluded.updated_at",
-        nodeId, JSON.stringify(hello.ui_resources ?? []), now,
-      );
-      this.sql.exec(
-        "INSERT INTO agentdock_bridge_capabilities(node_id, capabilities_json, updated_at) VALUES(?,?,?) ON CONFLICT(node_id) DO UPDATE SET capabilities_json=excluded.capabilities_json, updated_at=excluded.updated_at",
-        nodeId, JSON.stringify(bridgeCaps), now,
-      );
+      if (!contractUnchanged) {
+        this.sql.exec(
+          "INSERT INTO agentdock_tool_contracts(node_id, descriptors_json, updated_at) VALUES(?,?,?) ON CONFLICT(node_id) DO UPDATE SET descriptors_json=excluded.descriptors_json, updated_at=excluded.updated_at",
+          nodeId, JSON.stringify(hello.tools ?? []), now,
+        );
+      }
+      const existingUi = this.sql.exec("SELECT resources_json FROM agentdock_ui_resources WHERE node_id = ?", nodeId).toArray() as { resources_json: string }[];
+      if (!existingUi[0] || existingUi[0].resources_json !== uiJson) {
+        this.sql.exec(
+          "INSERT INTO agentdock_ui_resources(node_id, resources_json, updated_at) VALUES(?,?,?) ON CONFLICT(node_id) DO UPDATE SET resources_json=excluded.resources_json, updated_at=excluded.updated_at",
+          nodeId, uiJson, now,
+        );
+      }
+      const existingBridge = this.sql.exec("SELECT capabilities_json FROM agentdock_bridge_capabilities WHERE node_id = ?", nodeId).toArray() as { capabilities_json: string }[];
+      if (!existingBridge[0] || existingBridge[0].capabilities_json !== bridgeJson) {
+        this.sql.exec(
+          "INSERT INTO agentdock_bridge_capabilities(node_id, capabilities_json, updated_at) VALUES(?,?,?) ON CONFLICT(node_id) DO UPDATE SET capabilities_json=excluded.capabilities_json, updated_at=excluded.updated_at",
+          nodeId, bridgeJson, now,
+        );
+      }
     });
     return { ok: true, deviceId: node[0].device_id };
   }
@@ -1088,6 +1225,31 @@ export class ControlDO extends DurableObject<Env> {
     });
   }
 
+  /**
+   * UI resources published by each enabled node in its last node.hello.
+   * Used by the MCP resources/list projection; the caller filters by contract.
+   */
+  async listNodeUIResources(): Promise<{ nodeId: string; resources: Record<string, unknown>[] }[]> {
+    this.ensure();
+    const rows = this.sql
+      .exec(
+        `SELECT d.id AS node_id, r.resources_json
+         FROM agentdock_devices d
+         LEFT JOIN agentdock_ui_resources r ON r.node_id = d.id
+         WHERE d.enabled = 1
+         ORDER BY d.created_at ASC`,
+      )
+      .toArray() as unknown as { node_id: string; resources_json: string | null }[];
+    return rows.map((r) => {
+      let resources: unknown = [];
+      try { resources = JSON.parse(r.resources_json ?? "[]"); } catch { resources = []; }
+      return {
+        nodeId: r.node_id,
+        resources: Array.isArray(resources) ? (resources as Record<string, unknown>[]) : [],
+      };
+    });
+  }
+
   async getNodeByDeviceId(deviceId: string): Promise<{ id: string; device_id: string } | null> {    this.ensure();
     const rows = this.sql
       .exec("SELECT id, device_id FROM agentdock_devices WHERE device_id = ?", deviceId)
@@ -1155,6 +1317,10 @@ export interface PairResult {
   };
   device_token: string;
   connect_path: string;
+  server_edition: string;
+  server_version: string;
+  protocol_version: string;
+  contract_version: string;
 }
 
 export interface LoginResult {
@@ -1168,6 +1334,7 @@ export interface LoginResult {
     rememberMe: boolean;
     idleExpiresAt: string;
     absoluteExpiresAt: string;
+    csrf_token: string;
   };
 }
 
@@ -1176,6 +1343,7 @@ export interface SessionView {
   userId: string;
   username: string;
   csrfSalt: string;
+  csrfToken: string;
   mustChangePassword: boolean;
 }
 

@@ -1,12 +1,17 @@
 import type { Env, ControlDO } from "../do/ControlDO";
 import { AppError, json, fromRpcError } from "../lib/errors";
 import { OP } from "../lib/constants";
+import { buildForwardHeaders } from "../lib/forward-headers";
 import { requireFullSession } from "./auth";
 
 /**
  * Proxy an HTTP request to a connected AgentDock node via runtime.request.
- * Mirrors the Go version's invokeRuntime(): builds {method, path, query, body}
- * and sends it as a single WS RPC, then maps RemoteError -> HTTP.
+ * Builds {method, path, query, headers, body} and sends it as a single WS RPC,
+ * then maps RemoteError -> HTTP.
+ *
+ * `headers` is a Nexus-side extension over agentdock-protocol v0.9.0 (which
+ * sends method/path/query/body only); nodes that ignore unknown fields keep
+ * working unchanged.
  */
 export async function proxyToNode(
   request: Request,
@@ -26,6 +31,8 @@ export async function proxyToNode(
   const stub = env.NODE.get(env.NODE.idFromName(nodeId));
   const traceparent = request.headers.get("traceparent") ?? undefined;
   const tracestate = request.headers.get("tracestate") ?? undefined;
+  const body = opts.body ?? null;
+  const headers = buildForwardHeaders(request.headers, { hasBody: body !== null });
 
   let result: unknown;
   try {
@@ -33,7 +40,8 @@ export async function proxyToNode(
       method: opts.method ?? request.method,
       path: remotePath,
       query,
-      body: opts.body ?? null,
+      headers,
+      body,
     }, { traceparent, tracestate });
   } catch (e) {
     throw mapNodeError(e);

@@ -1,5 +1,15 @@
 /** Protocol constants — must match agentdock-protocol v0.9.0 byte-for-byte. */
 export const PROTOCOL_VERSION = "2";
+export const CONTRACT_VERSION = "0.9.0";
+export const SERVER_EDITION = "workers";
+export const SERVER_VERSION = "0.1.0-workers";
+
+export const NEXUS_HEADERS = {
+  EDITION: "X-Nexus-Edition",
+  VERSION: "X-Nexus-Version",
+  PROTOCOL: "X-Nexus-Protocol-Version",
+  CONTRACT: "X-Nexus-Contract-Version",
+} as const;
 
 export const MSG = {
   NODE_HELLO: "node.hello",

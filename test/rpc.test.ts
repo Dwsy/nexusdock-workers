@@ -106,10 +106,91 @@ it("HTTP runtime request -> tool.invoke -> tool.result -> HTTP response", async 
   node.client.close();
 });
 
+it("forwards allow-listed request headers and strips credentials", async () => {
+  const node = await connectNode();
+  const traceparent = "00-11111111111111111111111111111111-2222222222222222-01";
+  const httpP = call(`/v1/runtime/nodes/${node.nodeId}/tasks?foo=bar`, {
+    method: "POST",
+    headers: {
+      Cookie: adminCookie,
+      Authorization: "Bearer leak-me",
+      "X-CSRF-Token": "leak-csrf",
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "Accept-Language": "zh-CN",
+      "User-Agent": "vi-test-agent",
+      traceparent,
+      tracestate: "vendor=abc",
+      "X-Request-Id": "req-forward-1",
+      "X-Custom-Trace": "custom-1",
+    },
+    body: JSON.stringify({ title: "forwarded" }),
+  });
+
+  const invoke = await node.waitFor(MSG.TOOL_INVOKE);
+  expect(invoke.operation).toBe("runtime.request");
+  // Existing semantics are untouched by the new field.
+  expect(invoke.arguments.method).toBe("POST");
+  expect(invoke.arguments.path).toBe("/internal/runtime/tasks");
+  expect(invoke.arguments.query).toEqual({ foo: "bar" });
+  expect(invoke.arguments.body).toEqual({ title: "forwarded" });
+
+  const headers = invoke.arguments.headers as Record<string, string>;
+  expect(headers).toBeTruthy();
+  expect(headers["content-type"]).toBe("application/json");
+  expect(headers.accept).toBe("application/json");
+  expect(headers["accept-language"]).toBe("zh-CN");
+  expect(headers["user-agent"]).toBe("vi-test-agent");
+  expect(headers.traceparent).toBe(traceparent);
+  expect(headers.tracestate).toBe("vendor=abc");
+  expect(headers["x-request-id"]).toBe("req-forward-1");
+  expect(headers["x-custom-trace"]).toBe("custom-1");
+  // Credentials never reach the node.
+  expect(headers).not.toHaveProperty("authorization");
+  expect(headers).not.toHaveProperty("cookie");
+  expect(headers).not.toHaveProperty("x-csrf-token");
+  expect(JSON.stringify(headers)).not.toContain("leak-me");
+  expect(JSON.stringify(headers)).not.toContain(adminCookie.split("=")[1]);
+
+  node.client.send(JSON.stringify({ type: MSG.TOOL_RESULT, request_id: invoke.request_id, result: { ok: true } }));
+  expect((await httpP).status).toBe(200);
+  node.client.close();
+});
+
+it("declares application/json for a body sent without content-type, and none for GET", async () => {
+  const node = await connectNode();
+
+  // POST with a JSON body but no content-type header.
+  const postP = call(`/v1/runtime/nodes/${node.nodeId}/tasks`, {
+    method: "POST",
+    headers: { Cookie: adminCookie },
+    body: JSON.stringify({ title: "no-content-type" }),
+  });
+  const post = await node.waitFor(MSG.TOOL_INVOKE);
+  expect((post.arguments.headers as Record<string, string>)["content-type"]).toBe("application/json");
+  expect(post.arguments.body).toEqual({ title: "no-content-type" });
+  node.client.send(JSON.stringify({ type: MSG.TOOL_RESULT, request_id: post.request_id, result: { ok: true } }));
+  await postP;
+
+  // GET has no body, so no content-type is invented.
+  const getP = call(`/v1/runtime/nodes/${node.nodeId}/overview`, { headers: { Cookie: adminCookie, Accept: "application/json" } });
+  const get = await node.waitFor(MSG.TOOL_INVOKE);
+  const getHeaders = get.arguments.headers as Record<string, string>;
+  expect(getHeaders.accept).toBe("application/json");
+  expect(getHeaders).not.toHaveProperty("content-type");
+  expect(getHeaders).not.toHaveProperty("cookie");
+  node.client.send(JSON.stringify({ type: MSG.TOOL_RESULT, request_id: get.request_id, result: { ok: true } }));
+  expect((await getP).status).toBe(200);
+  node.client.close();
+});
+
 it("tool.error maps to HTTP error with node code", async () => {
   const node = await connectNode();
   const httpP = call(`/v1/runtime/nodes/${node.nodeId}/diagnostics`, { headers: { Cookie: adminCookie } });
   const invoke = await node.waitFor(MSG.TOOL_INVOKE);
+  // Same assembly on the diagnostics route: headers present, credentials gone.
+  expect(typeof invoke.arguments.headers).toBe("object");
+  expect(invoke.arguments.headers).not.toHaveProperty("cookie");
   node.client.send(JSON.stringify({
     type: MSG.TOOL_ERROR, request_id: invoke.request_id,
     error: { code: "DIAGNOSTICS_UNSUPPORTED", message: "not supported", category: "not_found" },

@@ -1,5 +1,13 @@
 /** Wire protocol types — mirror agentdock-protocol v0.9.0 exactly. */
-import { MSG, OP, PROTOCOL_VERSION } from "./constants";
+import {
+  CONTRACT_VERSION,
+  MSG,
+  NEXUS_HEADERS,
+  OP,
+  PROTOCOL_VERSION,
+  SERVER_EDITION,
+  SERVER_VERSION,
+} from "./constants";
 
 export interface RemoteError {
   code: string;
@@ -50,8 +58,36 @@ export interface Message {
   error?: RemoteError;
   hello?: Hello;
   protocol_version?: string;
+  contract_version?: string;
+  server_edition?: string;
+  server_version?: string;
   heartbeat_ms?: number;
   public_url?: string;
+}
+
+export interface NexusServerMeta {
+  server_edition: string;
+  server_version: string;
+  protocol_version: string;
+  contract_version: string;
+}
+
+export function nexusServerMeta(): NexusServerMeta {
+  return {
+    server_edition: SERVER_EDITION,
+    server_version: SERVER_VERSION,
+    protocol_version: PROTOCOL_VERSION,
+    contract_version: CONTRACT_VERSION,
+  };
+}
+
+export function nexusIdentityHeaders(): Record<string, string> {
+  return {
+    [NEXUS_HEADERS.EDITION]: SERVER_EDITION,
+    [NEXUS_HEADERS.VERSION]: SERVER_VERSION,
+    [NEXUS_HEADERS.PROTOCOL]: PROTOCOL_VERSION,
+    [NEXUS_HEADERS.CONTRACT]: CONTRACT_VERSION,
+  };
 }
 
 export function isType(m: Message, t: string): boolean {
@@ -63,7 +99,12 @@ export function nodeHello(): Message {
 }
 
 export function nodeReady(heartbeatMs: number, publicUrl: string): Message {
-  return { type: MSG.NODE_READY, protocol_version: PROTOCOL_VERSION, heartbeat_ms: heartbeatMs, public_url: publicUrl };
+  return {
+    type: MSG.NODE_READY,
+    ...nexusServerMeta(),
+    heartbeat_ms: heartbeatMs,
+    public_url: publicUrl,
+  };
 }
 
 export function heartbeatAck(): Message {

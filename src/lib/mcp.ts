@@ -21,7 +21,10 @@ export interface ToolDefinition {
   title?: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
   annotations?: Record<string, unknown>;
+  /** MCP Apps presentation binding (`_meta.ui.resourceUri`). */
+  _meta?: Record<string, unknown>;
   /** Nexus-owned tools have a handler; node tools route via nodeId at call time. */
   handler?: (args: Record<string, unknown>, ctx: ToolContext) => Promise<ToolResult>;
   nodeTool?: boolean;
@@ -32,12 +35,26 @@ export interface ToolContext {
   requestId: string;
   env: any;
   control: any;
+  /** Public origin used for citation URLs and MCP App resource metadata. */
+  publicUrl: string;
+  /** Whether the MCP Apps toggle is on; controls `_meta.ui` and resources. */
+  appsEnabled: boolean;
+  /** Per-request W3C trace context & allow-listed upstream headers. */
+  traceparent?: string;
+  tracestate?: string;
+  forwardHeaders?: Record<string, string>;
 }
 
-/** MCP tool result: text content + optional structured content. */
+/** MCP tool result: text/image content blocks + optional structured content. */
+export type ToolContentBlock =
+  | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string }
+  | Record<string, unknown>;
+
 export interface ToolResult {
-  content?: { type: "text"; text: string }[];
+  content?: ToolContentBlock[];
   structuredContent?: Record<string, unknown>;
+  _meta?: Record<string, unknown>;
   isError?: boolean;
 }
 
@@ -66,4 +83,5 @@ export const RPC_ERRORS = {
   METHOD_NOT_FOUND: -32601,
   INVALID_PARAMS: -32602,
   INTERNAL: -32603,
+  RESOURCE_NOT_FOUND: -32002,
 } as const;

@@ -361,6 +361,21 @@ workerd 日志里的 "uncaught exception ... NXErr:..." 是 DO 抛错被路由�
 - `.env.local`（真实域名）与 `.env.*`、`.dev.vars*`、`.wrangler/`、截图目录全部 gitignore；新增 `.env.example`。
 - 全仓库扫描：staged 文件中无域名/用户名/密码/token/配对码/长 hex 凭证。
 
+---
+
+## 性能治理与 AgentDock 联动增强（2026-11-18）
+
+**做了什么（D19 / D20）**
+- **性能治理（Workers 侧）**：
+  - DO 实例缓存 `schemaReady`、`masterSecret`、`mcpToken`、`mcpAppsEnabled`、`EconomyConfig`，模块内缓存 `HMAC`/`HKDF` 基础 `CryptoKey`（上限 8 条）。
+  - 合流与单 RPC 化：`ControlDO.authenticateMcpRequest()`、`RecallDO.recallBatchForSemantic()`、`RecallDO.recallLint()`、`RecallDO.privateNoteFullStatus()`；`login()`/`getSession()` 内置 `csrfToken` 消除冗余 CSRF RPC；消除 `env.__traceparent` 并发竞态；路由改静态导入并原地写响应头。
+  - `systemStatus()` 移除 `PRAGMA quick_check` 全库扫描改用 `SELECT 1`；`RecallDO.search()` 启用主键范围前缀裁剪与零分配 `indexOf`；`ControlDO.updateHello()` 在非空 `tool_contract_hash` 未变时跳过大合约 JSON 重写；`recordError()` 改单 SQL 裁剪；`artifacts.ts` 下载按 64 MiB 单缓冲区预分配（防 128 MiB Isolate OOM）。
+- **Workers ↔ AgentDock 联动与版本标识**：
+  - Workers 在响应头（`X-Nexus-Edition: workers`、`X-Nexus-Version`、`X-Nexus-Protocol-Version: 2`、`X-Nexus-Contract-Version: 0.9.0`）、`POST /v1/nodes/pair` 201 JSON、`node.ready` 帧及 `/v1/system/status` 统一声明 Workers 版本与协议号。
+  - `MCP tools/call` 透传白名单上游头与 W3C `traceparent`/`tracestate`；`lifecycle/query` 补齐过滤参数与 `count`。
+  - `~/Dev/AI/agentdock` 的 `nexusbridge`、`command_nexus`、`evolution/client.go` 识别并持久化 Workers 版本与协议号，接入 `tool.call` 上游头与 `nexus-bridge/workers (...)` UA，并修复 Workers 409 `LIFECYCLE_REVISION_CONFLICT` 识别。
+- **新增测试**：`test/perf-and-linkage.test.ts` 与 `agentdock` 侧 5 项单测（`identity_test.go`、`connection_state_test.go`、`client_test.go`、`command_nexus_test.go`、`service_test.go`）。
+
 
 
 

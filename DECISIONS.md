@@ -61,10 +61,13 @@
 
 ## D8 · MCP 手写 JSON-RPC，不引 SDK（2026-11-17）
 
-- **背景**：原版用 `modelcontextprotocol/go-sdk` 的 Streamable HTTP。
+- **背景**：原版用 `modelcontextprotocol/go-sdk` 的 Streamable HTTP，构造时显式配置 `Stateless: true, JSONResponse: true`（`internal/httpx/mcp_gateway.go`）。
 - **选择**：手写轻量 MCP JSON-RPC（initialize/ping/tools/list/call/resources），Stateless + JSON 响应。
-- **依据**：Workers 上引完整 SDK 体积/复杂度不划算；MCP 核心方法就这几个，手写可控且覆盖率足够（9 个 MCP 测试）。
-- **代价**：不覆盖 MCP 全部边缘特性（如完整 SSE 流、采样），够用即可。
+- **依据**：
+  1. Workers 上引完整 SDK 体积/复杂度不划算；MCP 核心方法就这几个，手写可控且覆盖率足够。
+  2. **SSE 与上游行为一致，不是本版简化**：`JSONResponse: true` 让 SDK 以 `application/json` 而非 `text/event-stream` 回复单次请求（SDK 注释指向 spec §2.1.5，该条为"二选一"）；`Stateless: true` 又让 SDK 对 GET/DELETE 直接返回 405（SDK 注释逐字："In Stateless mode, GET and DELETE requests return 405 Method Not Allowed"）。全仓库检索 `text/event-stream` / `EventSource` 均为 0 处，唯一的 `Flusher` 是 `trackedResponseWriter.Flush()` 的转发方法（与同处 `Hijack()` 一起为 WebSocket 服务），无任何业务调用。即 SSE 在上游从未被使用。
+- **与上游的唯一差异**：`DELETE /mcp` 上游返回 405，本版返回 204（无状态服务无会话可终止；spec 亦允许 405 表示不支持会话终止，两者语义等价）。
+- **代价**：不覆盖 SSE 流式推送与 sampling/roots。SSE 的价值是服务端主动推送，而本项目的主动事件（`node.hello`、tool 进度、心跳）走节点 WebSocket 通道，已在更底层解决；MCP 端点为请求-响应式（`tools/call` 无长时流式输出），补 SSE 只会增加 session 与事件路由复杂度而无消费方。若未来需要 `notifications/tools/list_changed` 之类的服务端通知，再补 session 层。
 
 ## D9 · 节省模式：alarm/touch/审计节流（2026-11-17）
 
@@ -127,6 +130,92 @@
 - **选择**：改后端契约为 UI 实际消费的形状（删除 `capabilities_json` 对外暴露，内部 DB 列名不变；`asFileEntry` 统一补 `name/type`；写后回读返回 `recall`）。同步更新测试与内部调用点。
 - **代价**：API 不再是「数据库行原样透出」，需要一层投影；但这正是 UI 契约，且比维护前端 fork 更便宜。
 - **附带**：登录页「请在运行 NexusDock 的主机上…」改为指向部署侧 `/v1/admin/init`（Workers 无主机，延续 D11 的文案修正）。
+
+---
+
+## D16 · MCP 契约补齐：照 mcpcontract 逐字对齐，做不到的能力显式 501（2026-11-17）
+
+- **背景**：`mcpcontract/{contract,input,output}.go` 定义 8 个 canonical 工具与对应 input/output schema，MCP `2025-06-18` 要求 `tools/list` 带 `outputSchema`。此前 `NEXUS_TOOLS` 只注册 4 个（`private_note_manage` 还是返回 `{notes: [], note: "backend pending"}` 的占位），`resources/list` 永远空，`agentdock_context` 输出的字段名（`id`）与 `FleetAgentDockContextOutputSchema`（`node_id`）不一致。
+- **取证**：`mcpcontract/contract.go` 的 8 个 `ToolNames()`；`input.go` 的 `recall_write.required = [target, action]`、`recall_write.action` 8 值、`recall_maintain.action` 5 值、`workflow_template_manage.action` 7 值；`output.go` 的 `FleetAgentDockContextOutputSchema`（`nodes[]{node_id,name,online,version,os,arch,capabilities,context,error}` + `shared{workflow_templates,recall,rules,warnings}`）；`internal/httpx/mcp_tools.go` 的 7 个 presentation 与 `canonicalCentralToolWithApps`（`OutputSchema` + `_meta.ui.resourceUri`）；`mcp_resources.go` 的 `ui://agentdock/{context,recall,workflow}` 自有 App + 节点 App 中继。
+- **选择**：
+  1. `src/lib/mcp-contract.ts` 成为 TS 侧唯一契约源（tool 名/输入/输出/注解/URI/MIME），运行时由它生成 `tools/list`，不再手写 schema。
+  2. `private_note_manage`、`recall_read/write/maintain`、`workflow_template_manage` 全部落到 `RecallDO` 真实方法；`workspace_context` 只作为节点工具存在，并重发布为 `NodeWorkspaceContextInputSchema`（`node_id` + 透传 `workdir`）。
+  3. 编辑类动作（patch/append/update_fact/diff）复用移植自 `internal/recall/edit.go` 的纯函数；**必须基于完整文档**（frontmatter + body）运算，否则下一次写入会静默丢 frontmatter——为此新增 `RecallDO.recallDocument()`，`recallRead()` 仍只返回 body 以免 UI 响应翻倍。
+  4. `resources/list` 把 MCP Apps 开关变成真实行为：开关关 → 空列表且工具不带 `_meta.ui`；开关开 → 3 个自有 App + 节点上报且 contract/MIME 匹配的资源（按 URI 去重）。
+  5. 无法在 Workers 实现的能力（模板向量索引、embedding reindex）返回 `501` + 结构化 code（`WORKFLOW_VECTOR_INDEX_UNSUPPORTED` / `EMBEDDING_REINDEX_UNSUPPORTED`），不返回 200 空壳。
+- **代价**：
+  - MCP App 渲染器是精简版（约 200 行），实现同一套 `ui/initialize`→`initialized`→`tool-result` 握手与 host 主题，但视觉密度不如上游 88 KB 的 `mcpapps/app.html`；URI/contract/MIME 完全一致，宿主绑定不受影响。
+  - 私有笔记写操作现在按 Go 契约要求 `confirmed`：此前 `POST /v1/private-notes/write` 不带确认也成功，属于宽松放行。两个既有测试 fixture 因此补 `confirmed: true`（行为对齐，不是测试放水）。
+  - 私有笔记加密是 `AES-GCM-256`（`NEXUS_MASTER_SECRET` 派生），不是 age/X25519，没有 `.keys` 身份文件，也没有 git-ignore 语义；`StatusResult` 里两项 git-ignore 恒为 `true`（明文只存在 DO SQLite，永远进不了 Git 工作区）。
+
+---
+
+## D17 · OAuth 授权服务器按 RFC 6749 收敛：form 编码、state、标准错误、resource 校验（2026-11-17）
+
+- **背景**：对 `/oauth/token` 与 `/oauth/authorize` 做真实客户端审查，发现 4 处会让真实 MCP 客户端连不上或拿到空 state 的缺陷，另有两处次要缺口。
+- **取证**：
+  - `internal/httpx/oauth.go` 的 token 端点用 `r.PostForm.Get()`，只接受 `application/x-www-form-urlencoded`；我们的 `readJson(request)` 对表单 body 抛 `SyntaxError` → 400 INVALID_JSON。
+  - `oauth.go` 把 `state` 放进 `authorizationValues()` 的隐藏字段并在 `redirectOAuthResult` 原样回传；我们 GET 不读 state、POST 拼出 `&state=` 空值。
+  - `oauth.go:299` 处 `parseOAuthAuthorizationRequest` 校验 `response_type == "code"`、`code_challenge_method == "S256"`、PKCE 值形如 `^[A-Za-z0-9._~-]{43,128}$`、`scope == mcp`、resource 等价；我们全放行。
+  - `oauth.go` 的 deny 分支走 `redirectOAuthResult(error=access_denied)`；我们抛 403 HTML。
+  - `oauth.go:174` 的 discovery 带 `resource_indicators_supported: true`；token 端点用 `auth.EquivalentResourceURI` 校验 `resource`（不一致 400 `invalid_target`）。
+- **顺带修掉的两处同源缺陷**（不修就等于没修完）：
+  - 授权表单 POST 原先只认 `X-CSRF-Token` 头，浏览器提交的 `csrf_token` 表单字段一律 403；改为表单字段优先、头也接受，值仍走 `verifyCsrf`。
+  - deny 一旦改成 302，未校验的 `redirect_uri` 就是开放重定向；补 Go 的 `ClientAllows`（`ControlDO.oauthClient`），GET/POST 在任何重定向之前都要验证 client+redirect_uri。
+- **选择**：
+  1. token 端点按 `Content-Type` 分流：`x-www-form-urlencoded` 走 `URLSearchParams`，`application/json` 仍接受（保留既有调用方兼容性），其它类型 400 `invalid_request`；重复参数拒绝。
+  2. 授权参数用 `src/lib/oauth.ts` 的 `parseAuthorizationParams` 单一入口，GET 与 POST 共用；`state` 不做 trim、不做改写，仅空值省略。
+  3. 授权失败/拒绝一律 302 回 `redirect_uri?error=...&state=...`；token 失败用 RFC 6749 §5.2 的 `{error, error_description}`，内部错误码到 OAuth 错误码做显式映射（`OAUTH_INVALID_TARGET → invalid_target` 等），不做消息文本嗅探。
+  4. `withHeaders` 的 `Referrer-Policy` 改为「仅在响应未设置时补 `no-referrer`」，让 consent 页能声明 `same-origin`——否则 Chromium 表单 POST 会带 `Origin: null` 被同源校验拒绝。
+- **代价**：
+  - JSON token 请求是 Go 没有的宽容路径；授权参数错误返回 JSON 错误体（Go 是纯文本 400），二者都非 RFC 强制，选结构化更利于排查。
+  - consent 页仍是极简表单（无 i18n、无样式），只保证协议字段完整；视觉上与 Go 的卡片式页面不同。
+  - `/oauth/authorize` 未实现 `must_change_password` 时的 `/change-password` 重定向（Go 有），该会话直接落到登录/授权失败分支。
+
+---
+
+## D18 · runtime.request 透传请求头：`headers` 字段 + 白名单（2026-11-17）
+
+- **背景**：Nexus 转发 runtime 请求时只送 `{method, path, query, body}`（Go `internal/agentdock/runtime_bridge.go:42-54` 同样如此），节点拿不到任何 HTTP 头。这是新增能力，不是补对齐。
+- **取证**：`src/routes/runtime.ts` 的 6 个调用点（diagnostics / overview / evolve / tasks·skills·mcp 通用 GET·DELETE·POST / oauth 回调）全部经 `proxyToNode()`，只有一处组装点，改一处即全覆盖。
+- **选择**：
+  1. 字段名用 `headers`，扁平 `string -> string`（键一律小写），与 `method/path/query/body` 并列放在 `runtime.request` 的 arguments 顶层；**不改** 现有四个字段语义，老节点忽略未知字段即为旧行为。
+  2. 白名单：`content-type`、`accept`、`accept-language`、`user-agent`、`traceparent`、`tracestate`、`x-request-id`，外加自定义 `x-*`。
+  3. 黑名单优先于 `x-` 规则：`authorization`、`cookie`、`proxy-authorization`、`x-csrf-token`。Nexus 的凭证只有三种载体——会话 Cookie、Bearer（MCP/设备 token）、CSRF 头；前两个是红线，第三个因为以 `x-` 开头会被前缀规则放行，必须显式拦。空值不入对象。
+  4. 有 body 时 `content-type` 固定为 `application/json`：WS 信封里的 `body` 是已 `JSON.parse` 的 JSON 值，复用原始头会在「客户端发 `text/plain` 但内容是 JSON」时对节点撒谎，制造解析歧义。
+- **为什么不是别的方案**：塞进 `query` 会污染业务语义且长度受限；塞进 `body` 会和业务 payload 冲突；单独发一条 WS 消息要多一次往返且节点侧还没有处理分支。`headers` 是最小、可忽略、可演进的形状。
+- **代价**：
+  - 接收端本轮不实现；节点侧目前只会看到多一个字段，没有任何行为变化。
+  - 单帧略增（多数请求 < 200 字节），不触及 `MAX_MESSAGE_BYTES`。
+  - 不透传 `content-length`/`host`/`accept-encoding`：body 在节点侧会重新序列化，这些头必然失真，传了反而误导。
+  - 将来若要支持 multipart/流式，需要扩展白名单并定义 body 编码，不能靠放开全传。
+
+---
+
+## D19 · Workers 性能治理：内存缓存、批处理 DO RPC、鉴权合流与 Artifact 内存封顶（2026-11-18）
+
+- **背景**：全链路性能审查发现 Workers 运行时存在多处放大 DO RPC 次数、SQLite 扫描与 Isolate 内存占用的热路径：1）`ControlDO.ensure()` / `RecallDO.ensure()` 每次 RPC 都查 `sqlite_master` + `app_meta`；2）`POST /v1/recall/search (semantic=true)` 与 `recall_maintain (action=lint)` 在路由/MCP 层做 `1 + N` 跨 DO RPC 循环（最多 501 / 201 次）；3）`/mcp`、登录/会话检查与 `PATCH/DELETE /nodes/:id` 存在重复鉴权与 CSRF DO 往返，且 `mcp-http.ts` 将 `traceparent` 写入共享 `env.__traceparent` 存在并发竞态；4）`ControlDO.systemStatus()` 每次执行 `PRAGMA quick_check` 全库扫描；5）`NodeDO.updateHello()` 每次重连都重写 `agentdock_tool_contracts` 大 JSON；6）`hmacHex`/`deriveKey` 每次重导 WebCrypto `CryptoKey`；7）`artifacts.ts` 下载先按 512 MB 上限收集 `chunks[]` 再 `concat`，超出 Workers 128 MiB Isolate 内存上限。
+- **选择**：
+  1. 在 DO 实例内存中缓存 `schemaReady`、`masterSecret`、`mcpToken`、`mcpAppsEnabled` 与 `EconomyConfig`；模块内为 `HMAC`/`HKDF` 基础密钥增加上限 8 条的缓存。
+  2. 新增单次 RPC：`ControlDO.authenticateMcpRequest()`（鉴权 + 读 `mcp_apps_enabled` 合一，并用 `reqMeta` 透传 `traceparent/tracestate/forwardHeaders` 消除 `env.__traceparent` 竞态）、`RecallDO.recallBatchForSemantic()`、`RecallDO.recallLint()`、`RecallDO.privateNoteFullStatus()`；`login()`/`getSession()` 直接携带 `csrfToken`，`requireCsrf()` 在路由内常量时间直验。
+  3. `RecallDO.search()` 使用主键前缀区间（`path >= prefix AND path < prefix + '\uffff'`）与零分配 `indexOf` 计数；`systemStatus()` 改用 `SELECT 1`；`recordError()` 用单条 SQL `LIMIT 1 OFFSET 100` 裁剪环形日志；`ControlDO.updateHello()` 在非空 `tool_contract_hash` 未变且合约表有记录时跳过大 JSON 重写。
+  4. `artifacts.ts` 下载按单缓冲区 64 MiB 上限预先一次分配 `Uint8Array(expectedSize)` 原位写入，消除双份峰值拷贝并防止超出 Isolate 128 MiB OOM。
+- **代价**：
+  - Artifact 公网签名直链下载受单次缓冲与 SHA-256 整包校验限制，实际安全上限收紧至 64 MiB（流式分片校验大文件仍需后续引入 R2）。
+  - DO 内存缓存在 DO 休眠/驱逐时自动清空重建，属于只读派生缓存，无一致性风险。
+
+---
+
+## D20 · Workers 发行标识、协议版本号与 AgentDock 双向联动（2026-11-18）
+
+- **背景**：`~/Dev/AI/agentdock` 需要明确识别连接的 NexusDock 是否为 Cloudflare Workers 版，并获取协议版本号（wire `protocol_version="2"` 与契约版本 `0.9.0`）；同时 `agentdock` 在 `tool.call` 透传上游请求头、evolution lifecycle 查询过滤与 Workers 结构化 409 错误码解析上存在联动缺口。
+- **选择**：
+  1. Workers 侧在 `src/lib/constants.ts` / `src/lib/protocol.ts` 定义规范标识：`SERVER_EDITION="workers"`、`SERVER_VERSION="0.1.0-workers"`、`PROTOCOL_VERSION="2"`、`CONTRACT_VERSION="0.9.0"`，并在所有 HTTP/WS 响应头下发 `X-Nexus-Edition` / `X-Nexus-Version` / `X-Nexus-Protocol-Version` / `X-Nexus-Contract-Version`（保持 `GET /health` JSON 体不变以守住既有契约），同时写入 `POST /v1/nodes/pair` 201 响应体、`node.ready` 帧及 `GET /v1/system/status`。
+  2. `mcp.ts` 的 `OP.TOOL_CALL` 载荷补充白名单过滤后的 `headers` 并透传 `traceparent`/`tracestate`；`RecallDO.lifecycleQuery` / `/internal/recall/lifecycle/query` 支持按 `evolution_id`、`query`、`statuses`、`types`、`scope`、`project`、`device`、`limit` 过滤并返回 `count`。
+  3. `~/Dev/AI/agentdock` 侧扩展 `nexusbridge.Identity` / `Status` / `ConnectionState`（`Server()`、`IsWorkers()`），`Pair` 与 `node.ready` 解析并持久化对端 edition/protocol/contract；`tool.call` 将 `headers` 注入 `observability.WithUpstreamHeaders`，并将桥接 UA 标记为 `nexus-bridge/workers (proto=2; contract=0.9.0; ver=0.1.0-workers)`（旧服务端仍回退 `nexus-bridge`）；`agentdock nexus pair|status` CLI 输出摘要；`internal/evolution/client.go` 的 `parseLifecycleError` 同时兼容 Go 版扁平错误体与 Workers 结构化 `{"error":{"code","message"}}` 的 `LIFECYCLE_REVISION_CONFLICT`。
+- **代价**：
+  - 增加 4 个小型 HTTP 响应头（~110 字节）及配对/握手可选 JSON 字段；旧版 AgentDock/Go Nexus 按协议忽略未知字段，完全向后兼容。
+  - 当前 `agentdock` 并发开发 `manual_llm` 期间，`runtime_api.go` / Web 控制台未在本轮强行耦合（由 `nexusbridge` 与 `command_nexus` 独立承载）。
 
 ---
 

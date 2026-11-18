@@ -62,7 +62,7 @@ bash scripts/init-admin.sh
 3. On the AgentDock node: `agentdock nexus pair --endpoint https://<your-worker> --code <code>`.
 4. Connect an AI client to MCP at `https://<your-worker>/mcp` using a Bearer MCP Access Token or OAuth.
 
-MCP tools: `agentdock_context`, `recall_search`, `workflow_template_manage`, `private_note_manage`, plus node tools projected from each connected node (routed with `node_id` over the node WebSocket).
+MCP tools: the 8 canonical tools from `agentdock-protocol/mcpcontract` — `agentdock_context`, `workspace_context`, `recall_search`, `recall_read`, `recall_write`, `recall_maintain`, `private_note_manage`, `workflow_template_manage` — plus node tools projected from each connected node (routed with `node_id` over the node WebSocket). `workspace_context` is published by nodes and republished under the Nexus input profile. MCP App resources (`ui://agentdock/*`) are served when `mcp_apps_enabled` is on.
 
 ## Differences from the Go edition (known trade-offs)
 

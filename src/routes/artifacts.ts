@@ -58,29 +58,38 @@ export async function handleArtifactDownload(
   if (!node) throw new AppError("AGENTDOCK_NODE_NOT_FOUND", "node not found", 404);
 
   const stub = env.NODE.get(env.NODE.idFromName(nodeId));
-  const chunks: Uint8Array[] = [];
+  let all: Uint8Array | null = null;
   let offset = 0;
-  let total = -1;
+  let total = 0;
   let expectedSize = -1;
-  const MAX_TOTAL = 512 * 1024 * 1024;
+  // Single-buffer SHA verification requires fitting in Workers' 128 MiB isolate RAM.
+  const MAX_BUFFER_BYTES = 64 * 1024 * 1024;
   let iterations = 0;
-  const maxIterations = Math.ceil(MAX_TOTAL / MAX_ARTIFACT_CHUNK) + 10;
+  const maxIterations = Math.ceil(MAX_BUFFER_BYTES / MAX_ARTIFACT_CHUNK) + 10;
 
   while (iterations++ < maxIterations) {
     const res = await stub.invoke(OP.ARTIFACT_READ, { artifact_id: artifactId, offset, max_bytes: MAX_ARTIFACT_CHUNK }, { timeoutMs: 30_000 }) as any;
     if (!res || res.offset !== offset) throw new AppError("AGENTDOCK_RUNTIME_BAD_RESPONSE", "artifact chunk offset mismatch", 502);
     if (expectedSize < 0) {
+      if (typeof res.size_bytes !== "number" || res.size_bytes < 0 || !Number.isInteger(res.size_bytes)) {
+        throw new AppError("AGENTDOCK_RUNTIME_BAD_RESPONSE", "artifact invalid size_bytes", 502);
+      }
+      if (res.size_bytes > MAX_BUFFER_BYTES) {
+        throw new AppError("VALIDATION", "artifact exceeds Workers 64 MiB buffer limit", 413);
+      }
       expectedSize = res.size_bytes;
-      total = 0;
       if (res.sha256 && res.sha256.toLowerCase() !== sha.toLowerCase()) throw new AppError("AGENTDOCK_RUNTIME_BAD_RESPONSE", "artifact sha mismatch", 502);
+      all = new Uint8Array(expectedSize);
     } else if (res.size_bytes !== expectedSize) {
       throw new AppError("AGENTDOCK_RUNTIME_BAD_RESPONSE", "artifact size changed", 502);
     }
     const data = decodeBase64(String(res.data_base64 ?? ""));
     if (res.offset + data.length !== res.next_offset) throw new AppError("AGENTDOCK_RUNTIME_BAD_RESPONSE", "artifact next_offset mismatch", 502);
-    chunks.push(data);
     total += data.length;
-    if (total > MAX_TOTAL) throw new AppError("VALIDATION", "artifact too large", 413);
+    if (total > MAX_BUFFER_BYTES || offset + data.length > expectedSize) {
+      throw new AppError("VALIDATION", "artifact too large", 413);
+    }
+    all!.set(data, offset);
     offset = res.next_offset;
     if (res.eof) {
       if (offset !== expectedSize) throw new AppError("AGENTDOCK_RUNTIME_BAD_RESPONSE", "artifact eof before size", 502);
@@ -89,8 +98,9 @@ export async function handleArtifactDownload(
     if (data.length === 0) throw new AppError("AGENTDOCK_RUNTIME_BAD_RESPONSE", "artifact stream stalled", 502);
   }
 
+  if (!all) throw new AppError("AGENTDOCK_RUNTIME_BAD_RESPONSE", "artifact empty response", 502);
+
   // Verify final SHA over all bytes before releasing.
-  const all = concat(chunks);
   const digest = await crypto.subtle.digest("SHA-256", all as BufferSource);
   let hex = "";
   for (const b of new Uint8Array(digest)) hex += b.toString(16).padStart(2, "0");
@@ -110,13 +120,6 @@ function decodeBase64(s: string): Uint8Array {
   const bin = atob(s);
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-function concat(chunks: Uint8Array[]): Uint8Array {
-  const total = chunks.reduce((n, c) => n + c.length, 0);
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) { out.set(c, off); off += c.length; }
   return out;
 }
 function sanitizeFilename(s: string): string {

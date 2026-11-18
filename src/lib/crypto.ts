@@ -16,6 +16,32 @@ import { hex, randomBytes, constantTimeEqual } from "./util";
 const PBKDF2_ITERATIONS = 100_000;
 const SALT_BYTES = 16;
 const KEY_BITS = 256;
+const KEY_CACHE_MAX = 8;
+const ENCODER = new TextEncoder();
+const DECODER = new TextDecoder();
+
+const hmacKeyCache = new Map<string, Promise<CryptoKey>>();
+const hkdfKeyCache = new Map<string, Promise<CryptoKey>>();
+
+function getCachedCryptoKey(
+  cache: Map<string, Promise<CryptoKey>>,
+  secret: Uint8Array,
+  loader: () => Promise<CryptoKey>,
+): Promise<CryptoKey> {
+  const key = hex(secret);
+  const hit = cache.get(key);
+  if (hit) return hit;
+  if (cache.size >= KEY_CACHE_MAX) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  const promise = loader().catch((err) => {
+    cache.delete(key);
+    throw err;
+  });
+  cache.set(key, promise);
+  return promise;
+}
 
 export async function hashPassword(password: string): Promise<string> {
   const salt = randomBytes(SALT_BYTES);
@@ -48,7 +74,7 @@ export function dummyPasswordHash(): Promise<string> {
 async function pbkdf2(password: string, salt: Uint8Array, iterations: number): Promise<Uint8Array> {
   const baseKey = await crypto.subtle.importKey(
     "raw",
-    new TextEncoder().encode(password),
+    ENCODER.encode(password),
     "PBKDF2",
     false,
     ["deriveBits"],
@@ -81,16 +107,20 @@ function base64urlBytes(bytes: Uint8Array): string {
 
 /** HMAC via WebCrypto, hex output. Used for CSRF and artifact signatures. */
 export async function hmacHex(secret: Uint8Array, message: string): Promise<string> {
-  const key = await crypto.subtle.importKey("raw", secret as BufferSource, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message));
+  const key = await getCachedCryptoKey(hmacKeyCache, secret, () =>
+    crypto.subtle.importKey("raw", secret as BufferSource, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]),
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, ENCODER.encode(message));
   return hex(new Uint8Array(sig));
 }
 
 /** Derive a symmetric AES-GCM key from the master secret + a label. */
 export async function deriveKey(master: Uint8Array, label: string): Promise<CryptoKey> {
-  const base = await crypto.subtle.importKey("raw", master as BufferSource, "HKDF", false, ["deriveKey"]);
+  const base = await getCachedCryptoKey(hkdfKeyCache, master, () =>
+    crypto.subtle.importKey("raw", master as BufferSource, "HKDF", false, ["deriveKey"]),
+  );
   return crypto.subtle.deriveKey(
-    { name: "HKDF", hash: "SHA-256", salt: new TextEncoder().encode(label), info: new TextEncoder().encode("nexusdock-backup") },
+    { name: "HKDF", hash: "SHA-256", salt: ENCODER.encode(label), info: ENCODER.encode("nexusdock-backup") },
     base,
     { name: "AES-GCM", length: 256 },
     false,
@@ -102,7 +132,7 @@ export async function deriveKey(master: Uint8Array, label: string): Promise<Cryp
 export async function encryptBackup(master: Uint8Array, label: string, plaintext: string): Promise<string> {
   const key = await deriveKey(master, label);
   const nonce = randomBytes(12);
-  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce as BufferSource }, key, new TextEncoder().encode(plaintext));
+  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce as BufferSource }, key, ENCODER.encode(plaintext));
   const combined = new Uint8Array(1 + nonce.length + new Uint8Array(ct).length);
   combined[0] = 1;
   combined.set(nonce, 1);
@@ -117,7 +147,7 @@ export async function decryptBackup(master: Uint8Array, label: string, encoded: 
   const nonce = combined.slice(1, 13);
   const ct = combined.slice(13);
   const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: nonce as BufferSource }, key, ct as BufferSource);
-  return new TextDecoder().decode(plain);
+  return DECODER.decode(plain);
 }
 
 function bytesFromBase64url(s: string): Uint8Array {

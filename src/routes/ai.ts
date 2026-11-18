@@ -1,6 +1,55 @@
-import { json } from "../lib/errors";
+import { AppError, json } from "../lib/errors";
 import { embedTexts, cosine, rrfFuse, type EmbeddingConfig } from "../lib/embedding";
 import { requireFullSession } from "./auth";
+
+interface Stage3Config {
+  endpoint: string;
+  model: string;
+  apiKey?: string;
+  timeoutMs: number;
+}
+
+/** Base URL, `/v1` or the full path all resolve to `/chat/completions`. */
+function stage3ChatEndpoint(endpoint: string): string {
+  const trimmed = endpoint.trim().replace(/\/+$/, "");
+  if (trimmed === "") return "";
+  if (trimmed.endsWith("/chat/completions")) return trimmed;
+  if (/\/v1$/.test(trimmed)) return trimmed + "/chat/completions";
+  return trimmed + "/v1/chat/completions";
+}
+
+/** Minimal authenticated chat completion used only as a connection probe. */
+async function probeStage3(cfg: Stage3Config): Promise<string> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), cfg.timeoutMs || 30_000);
+  try {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
+    const res = await fetch(stage3ChatEndpoint(cfg.endpoint), {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model: cfg.model,
+        messages: [{ role: "user", content: "Reply with OK." }],
+        temperature: 0,
+        max_tokens: 8,
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`chat completion returned ${res.status}`);
+    const data = await res.json() as { choices?: { message?: { content?: unknown } }[] };
+    const content = data.choices?.[0]?.message?.content;
+    return typeof content === "string" ? content : "";
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Keep upstream error text useful but never echo credentials. */
+function redact(err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err);
+  return message.replace(/(sk-|Bearer\s+)[A-Za-z0-9._-]+/g, "$1***");
+}
 
 /** Deterministic local fallback embedding (character bigrams hashed into 64 dims). */
 function localEmbed(text: string): number[] {
@@ -42,6 +91,50 @@ export async function handleAiRoute(
   if (path === "/v1/embeddings/status" && method === "GET") {
     const cfg = await control.embeddingConfig();
     return json({ ok: true, enabled: cfg.enabled, endpoint: cfg.endpoint, model: cfg.model, mode: cfg.enabled && cfg.endpoint ? "external" : "local-fallback" });
+  }
+  if (path === "/v1/embeddings/reindex" && method === "POST") {
+    // Workers embeds at query time and keeps no vector index (no filesystem, no
+    // R2/Vectorize binding in scope). Answer with an explicit code instead of
+    // reporting a fake reindex that touched nothing.
+    throw new AppError(
+      "EMBEDDING_REINDEX_UNSUPPORTED",
+      "embedding reindex is not implemented in the Workers edition: vectors are computed per query and never persisted (no filesystem, no R2/Vectorize binding)",
+      501,
+    );
+  }
+  if (path === "/v1/settings/ai/test/embedding" && method === "POST") {
+    const cfg = await control.embeddingConfig();
+    const started = Date.now();
+    const result: Record<string, unknown> = { ok: false, target: "embedding", model: cfg.model, latency_ms: 0 };
+    if (!cfg.enabled || !cfg.endpoint) {
+      return json({ ...result, message: "向量服务尚未配置。" });
+    }
+    try {
+      const vectors = await embedTexts(cfg, ["ping"]);
+      result.ok = vectors.length === 1 && vectors[0].length > 0;
+      result.message = result.ok ? "向量服务连接正常，Embedding 请求可用。" : "向量服务返回空向量。";
+    } catch (err) {
+      result.message = "向量连接测试失败：" + redact(err);
+    }
+    result.latency_ms = Date.now() - started;
+    return json(result);
+  }
+  if (path === "/v1/settings/ai/test/stage3" && method === "POST") {
+    const cfg = await control.stage3Config();
+    const started = Date.now();
+    const result: Record<string, unknown> = { ok: false, target: "stage3", model: cfg.model, latency_ms: 0 };
+    if (!cfg.endpoint || !cfg.model) {
+      return json({ ...result, message: "Stage 3 模型尚未配置。" });
+    }
+    try {
+      const content = await probeStage3(cfg);
+      result.ok = content.trim() !== "";
+      result.message = result.ok ? "模型连接正常，认证和模型名均可用。" : "Stage 3 模型返回空内容。";
+    } catch (err) {
+      result.message = "模型连接测试失败：" + redact(err);
+    }
+    result.latency_ms = Date.now() - started;
+    return json(result);
   }
   if (path === "/v1/embeddings/search" && method === "POST") {
     const body = await request.json().catch(() => ({})) as Record<string, unknown>;

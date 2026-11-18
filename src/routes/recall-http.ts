@@ -1,6 +1,7 @@
 import type { Env } from "../do/ControlDO";
 import { AppError, json } from "../lib/errors";
 import { requireSession, requireFullSession, requireCsrf } from "./auth";
+import { semanticRank } from "./ai";
 
 async function recallStub(env: Env): Promise<any> {
   return env.RECALL.get(env.RECALL.idFromName("global"));
@@ -69,14 +70,10 @@ export async function handleRecallRoute(
     if (!b.semantic) return json({ ok: true, results: lexical });
 
     // P8 hybrid: fuse lexical ranking with embedding similarity (graceful degradation).
-    const { semanticRank } = await import("./ai");
-    const cfg = await control.embeddingConfig();
-    const entries = await recall.recallList(b.prefix as string | undefined, 500);
-    const semanticEntries = [] as { id: string; text: string }[];
-    for (const e of entries as any[]) {
-      const doc = await recall.recallRead(e.path);
-      if (doc) semanticEntries.push({ id: doc.path, text: (doc.frontmatter?.title ?? "") + " " + doc.content });
-    }
+    const [cfg, semanticEntries] = await Promise.all([
+      control.embeddingConfig(),
+      recall.recallBatchForSemantic(b.prefix as string | undefined, 500) as Promise<{ id: string; text: string }[]>,
+    ]);
     const ranked = await semanticRank(
       query, semanticEntries, (lexical as any[]).map((r) => r.path), cfg, maxResults ?? 20,
     );
@@ -95,6 +92,10 @@ export async function handleRecallRoute(
     await requireCsrf(request, control, ar);
     const b = await readJson(request);
     return json(await recall.recallWrite(String(b.path ?? ""), String(b.content ?? ""), { overwrite: true, confirmed: true }));
+  }
+  if (path === "/v1/recall/cards/capture" && method === "POST") {
+    await authorize(request, control);
+    return json(await recall.recallCardCapture(await readJson(request)));
   }
   if (path === "/v1/recall/cards/search" && method === "POST") {
     await authorize(request, control);
@@ -137,20 +138,39 @@ export async function handleRecallRoute(
   }
   const wfMatch = /^\/v1\/workflow-templates\/([^/]+)\/([^/]+)(\/retire)?$/.exec(path);
   if (wfMatch) {
-    await authorize(request, control);
     if (wfMatch[3] && method === "POST") {
       const ar = await requireFullSession(request, control);
       await requireCsrf(request, control, ar);
       return json(await recall.workflowRetire(decodeURIComponent(wfMatch[1]), decodeURIComponent(wfMatch[2])));
     }
+    await authorize(request, control);
     return json({ ok: true, template: await recall.workflowGet(decodeURIComponent(wfMatch[1]), decodeURIComponent(wfMatch[2])) });
+  }
+  // Template vector search is not implemented on Workers (no persisted vector
+  // store). Answer with an explicit structured code instead of an empty index.
+  if (path === "/v1/workflow-templates/vector-index" && method === "GET") {
+    await authorize(request, control);
+    throw new AppError(
+      "WORKFLOW_VECTOR_INDEX_UNSUPPORTED",
+      "workflow template vector index is not implemented in the Workers edition: template vectors are never persisted (no filesystem, no R2/Vectorize binding)",
+      501,
+    );
+  }
+  if (path === "/v1/workflow-templates/reindex" && method === "POST") {
+    const ar = await requireFullSession(request, control);
+    await requireCsrf(request, control, ar);
+    throw new AppError(
+      "WORKFLOW_VECTOR_INDEX_UNSUPPORTED",
+      "workflow template vector reindex is not implemented in the Workers edition: template vectors are never persisted (no filesystem, no R2/Vectorize binding)",
+      501,
+    );
   }
 
   // Private notes
   if (path === "/v1/private-notes/status" && method === "POST") {
     await authorize(request, control);
-    const master = Array.from(await control.masterSecret());
-    return json(Object.assign({ ok: true }, await recall.privateNoteBackupStatus(master), await recall.privateNoteStatus()));
+    const master = await control.masterSecret();
+    return json(Object.assign({ ok: true }, await recall.privateNoteFullStatus(master)));
   }
   if (path === "/v1/private-notes/search" && method === "POST") {
     await authorize(request, control);
@@ -160,7 +180,7 @@ export async function handleRecallRoute(
   if (path === "/v1/private-notes/read" && method === "POST") {
     const ar = await requireFullSession(request, control);
     const b = await readJson(request);
-    const note = await recall.privateNoteRead(String(b.path ?? ""));
+    const note = await recall.privateNoteRead(String(b.path ?? ""), b.max_bytes as number | undefined);
     if (!note) throw new AppError("NOT_FOUND", "note not found", 404);
     return json(Object.assign({ ok: true }, note));
   }
@@ -168,8 +188,24 @@ export async function handleRecallRoute(
     const ar = await requireFullSession(request, control);
     await requireCsrf(request, control, ar);
     const b = await readJson(request);
-    const master = Array.from(await control.masterSecret());
-    return json(await recall.privateNoteWrite(String(b.path ?? ""), String(b.content ?? ""), master));
+    const master = await control.masterSecret();
+    return json(Object.assign({ ok: true }, await recall.privateNoteUpsert({
+      path: b.path as string | undefined,
+      category: b.category as string | undefined,
+      title: b.title as string | undefined,
+      summary: b.summary as string | undefined,
+      tags: Array.isArray(b.tags) ? b.tags.map(String) : undefined,
+      content: b.content as string | undefined,
+      confirmed: !!b.confirmed,
+      overwrite: !!b.overwrite,
+    }, master)));
+  }
+  if (path === "/v1/private-notes/maintenance" && method === "POST") {
+    const ar = await requireFullSession(request, control);
+    await requireCsrf(request, control, ar);
+    const b = await readJson(request);
+    const master = await control.masterSecret();
+    return json(Object.assign({ ok: true }, await recall.privateNoteMaintain(String(b.action ?? ""), master)));
   }
   if (path === "/v1/private-notes/delete" && method === "POST") {
     const ar = await requireFullSession(request, control);
@@ -181,15 +217,43 @@ export async function handleRecallRoute(
 
   // Evolution lifecycle (device token only)
   if (path === "/internal/recall/lifecycle/query" && method === "POST") {
-    const auth = request.headers.get("Authorization") ?? "";
-    const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-    const identity = token ? await control.authenticateDeviceToken(token) : null;
-    if (!identity?.enabled) throw new AppError("UNAUTHORIZED", "device token required", 401);
+    await requireDeviceToken(request, control);
     const b = await readJson(request);
-    return json({ ok: true, records: await recall.lifecycleQuery(b.evolution_id as string | undefined) });
+    const records = await recall.lifecycleQuery({
+      evolution_id: b.evolution_id as string | undefined,
+      query: b.query as string | undefined,
+      statuses: Array.isArray(b.statuses) ? b.statuses.map(String) : undefined,
+      types: Array.isArray(b.types) ? b.types.map(String) : undefined,
+      scope: b.scope as string | undefined,
+      project: b.project as string | undefined,
+      device: b.device as string | undefined,
+      limit: typeof b.limit === "number" ? b.limit : undefined,
+    }) as unknown[];
+    return json({ ok: true, records, count: records.length });
+  }
+  if (path === "/internal/recall/lifecycle/transition" && method === "POST") {
+    await requireDeviceToken(request, control);
+    const b = await readJson(request);
+    const result = await recall.lifecycleTransition({
+      operation_id: String(b.operation_id ?? ""),
+      expected_revision: Number(b.expected_revision ?? 0),
+      policy_version: String(b.policy_version ?? ""),
+      next_state: String(b.next_state ?? ""),
+      evidence_refs: Array.isArray(b.evidence_refs) ? b.evidence_refs.map(String) : undefined,
+      record: b.record as never,
+    });
+    return json(result);
   }
 
   return null;
+}
+
+/** Evolution writes belong to paired, enabled AgentDock devices only. */
+async function requireDeviceToken(request: Request, control: any): Promise<void> {
+  const auth = request.headers.get("Authorization") ?? "";
+  const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  const identity = token ? await control.authenticateDeviceToken(token) : null;
+  if (!identity?.enabled) throw new AppError("UNAUTHORIZED", "device token required", 401);
 }
 
 /**

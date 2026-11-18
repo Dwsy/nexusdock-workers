@@ -63,7 +63,7 @@ it("artifact sign validates sha format", async () => {
 it("private note encrypted backup round-trips and verifies", async () => {
   const write = await call("/v1/private-notes/write", {
     method: "POST", headers: hdrs(),
-    body: JSON.stringify({ path: "enc-note.md", content: "---\ntitle: Encrypted\ntags: secret\n---\nbackup this body" }),
+    body: JSON.stringify({ path: "enc-note.md", content: "---\ntitle: Encrypted\ntags: secret\n---\nbackup this body", confirmed: true }),
   });
   expect(write.status).toBe(200);
   expect(((await write.json()) as any).encrypted).toBe(true);
