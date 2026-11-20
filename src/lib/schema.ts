@@ -111,6 +111,14 @@ CREATE INDEX IF NOT EXISTS idx_oauth_grants_access ON oauth_grants(access_token_
 CREATE INDEX IF NOT EXISTS idx_oauth_grants_refresh ON oauth_grants(refresh_token_hash, revoked_at, refresh_expires_at);
 CREATE INDEX IF NOT EXISTS idx_oauth_grants_user ON oauth_grants(user_id, revoked_at);
 
+CREATE TABLE IF NOT EXISTS oauth_grant_metadata (
+  grant_id TEXT PRIMARY KEY REFERENCES oauth_grants(id) ON DELETE CASCADE,
+  label TEXT NOT NULL DEFAULT '',
+  user_agent TEXT NOT NULL DEFAULT '',
+  user_agent_source TEXT CHECK (user_agent_source IN ('mcp','token')),
+  last_seen_at TEXT
+);
+
 CREATE TABLE IF NOT EXISTS oauth_refresh_token_history (
   token_hash TEXT PRIMARY KEY,
   grant_id TEXT NOT NULL REFERENCES oauth_grants(id) ON DELETE CASCADE,

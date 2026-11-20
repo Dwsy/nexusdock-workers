@@ -25,10 +25,27 @@ it("SPA client routes fall back to index", async () => {
   expect(await res.text()).toContain('id="root"');
 });
 
-it("static assets get immutable cache headers", async () => {
-  const res = await call("/ui/assets/index--4sFosyM.js");
+it("the SPA bundle mounts the OAuth panel and keeps immutable caching", async () => {
+  const html = await (await call("/")).text();
+  const bundle = html.match(/src="(\/ui\/assets\/index-[^"/]+\.js)"/)?.[1];
+  expect(bundle).toBeDefined();
+  const res = await call(bundle!);
   expect(res.status).toBe(200);
   expect(res.headers.get("Cache-Control")).toContain("immutable");
+  const source = await res.text();
+  expect(source).toContain('import "/ui/oauth-clients.js"');
+  expect(source).toContain("`nexus-oauth-clients`");
+  expect(html).toContain('href="/ui/oauth-clients.css"');
+});
+
+it("serves the OAuth panel's editable source as revalidated assets", async () => {
+  const [module, stylesheet] = await Promise.all([call("/ui/oauth-clients.js"), call("/ui/oauth-clients.css")]);
+  expect(module.status).toBe(200);
+  expect(module.headers.get("Content-Type")).toContain("javascript");
+  expect(module.headers.get("Cache-Control")).toBe("no-cache");
+  expect(stylesheet.status).toBe(200);
+  expect(stylesheet.headers.get("Content-Type")).toContain("text/css");
+  expect(stylesheet.headers.get("Cache-Control")).toBe("no-cache");
 });
 
 it("all responses carry request id + x-content-type-options", async () => {

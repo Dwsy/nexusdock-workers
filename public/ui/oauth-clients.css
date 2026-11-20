@@ -1,0 +1,135 @@
+nexus-oauth-clients {
+  display: block;
+  min-width: 0;
+}
+
+.oauth-clients > header,
+.oauth-client-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+.oauth-client-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.oauth-client {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.oauth-client + .oauth-client {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--nx-line);
+}
+
+.oauth-client-heading h4 {
+  margin: 0;
+  min-width: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.oauth-client-status {
+  flex: none;
+  border: 1px solid var(--nx-line);
+  border-radius: 999px;
+  padding: 2px 8px;
+  color: var(--nx-muted);
+  font-size: 11px;
+}
+
+.oauth-client-status[data-status="active"] {
+  border-color: var(--nx-success-line);
+  background: var(--nx-success-bg);
+  color: var(--nx-success);
+}
+
+.oauth-client-muted,
+.oauth-client-notice {
+  margin: 0;
+  color: var(--nx-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.oauth-client-notice:empty {
+  display: none;
+}
+
+.oauth-client-notice.is-error {
+  color: var(--nx-danger);
+}
+
+.oauth-client-dates {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 128px), 1fr));
+  gap: 6px 14px;
+  margin: 2px 0;
+  font-size: 12px;
+}
+
+.oauth-client-dates dt {
+  color: var(--nx-muted);
+  font-size: 11px;
+}
+
+.oauth-client-dates dd {
+  margin: 2px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.oauth-client-agent {
+  min-width: 0;
+  color: var(--nx-muted);
+  font-size: 12px;
+}
+
+.oauth-client-agent summary {
+  min-height: 24px;
+  cursor: pointer;
+}
+
+.oauth-client-agent > code {
+  display: block;
+  background: var(--nx-surface-soft);
+  border-radius: 5px;
+  padding: 7px 9px;
+  color: var(--nx-text);
+  overflow-wrap: anywhere;
+}
+
+.oauth-client-actions,
+.oauth-client-editor {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+}
+
+.oauth-client-actions[hidden],
+.oauth-client-editor[hidden] {
+  display: none;
+}
+
+.oauth-client-editor label {
+  flex: 1 1 180px;
+}
+
+.oauth-client-editor input {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--nx-line);
+  background: var(--nx-surface);
+  color: var(--nx-text);
+  border-radius: 5px;
+  padding: 6px 8px;
+  font: inherit;
+  font-size: 14px;
+}

@@ -29,6 +29,46 @@ import { nexusServerMeta } from "../lib/protocol";
 import type { NodeDO } from "./NodeDO";
 import type { RecallDO } from "./RecallDO";
 
+const OAUTH_USER_AGENT_LIMIT = 512;
+const OAUTH_MCP_TOUCH_MS = 5 * 60_000;
+
+type OAuthUserAgentSource = "mcp" | "token" | null;
+
+type OAuthGrantView = {
+  id: string;
+  client_name: string;
+  resource: string;
+  label: string;
+  user_agent: string;
+  user_agent_source: OAuthUserAgentSource;
+  status: "active" | "expired" | "revoked";
+  created_at: string;
+  last_seen_at: string | null;
+  refresh_expires_at: string;
+  revoked_at: string | null;
+};
+
+type OAuthAccessRow = {
+  id: string;
+  user_id: string;
+  resource: string;
+  access_expires_at: string;
+  revoked_at: string | null;
+  last_seen_at: string | null;
+  user_agent_source: OAuthUserAgentSource;
+};
+
+async function prepareOAuthTokens() {
+  const access = generateToken("at_");
+  const refresh = generateToken("rt_");
+  const [accessHash, refreshHash] = await Promise.all([sha256Hex(access), sha256Hex(refresh)]);
+  return {
+    accessHash,
+    refreshHash,
+    response: { access_token: access, refresh_token: refresh, token_type: "Bearer", expires_in: 3600 },
+  };
+}
+
 export interface Env {
   CONTROL: DurableObjectNamespace<ControlDO>;
   NODE: DurableObjectNamespace<NodeDO>;
@@ -118,7 +158,7 @@ export class ControlDO extends DurableObject<Env> {
       this.schemaReady = true;
       return { schemaVersion: SCHEMA_VERSION, initialized: false };
     }
-    // Fresh install (Workers has no legacy DB to migrate). Build all tables.
+    // CREATE IF NOT EXISTS also adds new tables to existing Workers stores.
     await this.ctx.storage.transaction(async () => this.buildSchema());
     this.schemaReady = true;
     return { schemaVersion: SCHEMA_VERSION, initialized: true };
@@ -811,9 +851,10 @@ export class ControlDO extends DurableObject<Env> {
   /** Exchange an authorization code or refresh token for tokens. */
   async oauthToken(input: {
     grant_type: string; code?: string; refresh_token?: string; client_id: string;
-    redirect_uri?: string; code_verifier?: string; resource?: string;
+    redirect_uri?: string; code_verifier?: string; resource?: string; userAgent?: string;
   }): Promise<Record<string, unknown>> {
     this.ensure();
+    const userAgent = (input.userAgent ?? "").slice(0, OAUTH_USER_AGENT_LIMIT);
     const client = this.getClient(input.client_id);
     if (!client) throw new AppError("OAUTH_INVALID_CLIENT", "invalid client", 400);
 
@@ -844,14 +885,26 @@ export class ControlDO extends DurableObject<Env> {
       const computed = base64url(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input.code_verifier)).then((b) => new Uint8Array(b)));
       if (!constantTimeEqual(computed, c.code_challenge)) throw new AppError("VALIDATION", "PKCE verification failed", 400);
 
+      const id = newID("oauthg");
+      const tokens = await prepareOAuthTokens();
       const now = Date.now();
-      const grant = await this.issueGrant(input.client_id, c.user_id, c.resource);
-      await this.ctx.storage.transaction(async () => {
-        const r = this.sql.exec("UPDATE oauth_authorization_codes SET used_at=?, grant_id=? WHERE code_hash=? AND used_at IS NULL", iso(now), grant.id, codeHash);
-        if (r.rowsWritten < 1) throw new AppError("VALIDATION", "code already used", 400);
+      this.ctx.storage.transactionSync(() => {
+        const consumed = this.sql.exec(
+          `UPDATE oauth_authorization_codes SET used_at=?, grant_id=?
+           WHERE code_hash=? AND used_at IS NULL AND expires_at>? RETURNING code_hash`,
+          iso(now), id, codeHash, iso(now),
+        ).toArray();
+        if (consumed.length === 0) throw new AppError("VALIDATION", "invalid authorization code", 400);
+        this.sql.exec(
+          `INSERT INTO oauth_grants(id, client_id, user_id, resource, scope, access_token_hash, refresh_token_hash, access_expires_at, refresh_expires_at, created_at, updated_at)
+           VALUES(?,?,?,?,'mcp',?,?,?,?,?,?)`,
+          id, input.client_id, c.user_id, c.resource, tokens.accessHash, tokens.refreshHash,
+          iso(now + 3600_000), iso(now + 90 * 24 * 3600_000), iso(now), iso(now),
+        );
+        this.recordOAuthTokenUserAgent(id, userAgent);
         this.sql.exec("UPDATE oauth_clients SET last_used_at=? WHERE id=?", iso(now), input.client_id);
       });
-      return grant.response;
+      return { ...tokens.response, scope: "mcp" };
     }
 
     if (input.grant_type === "refresh_token") {
@@ -870,57 +923,107 @@ export class ControlDO extends DurableObject<Env> {
         this.sql.exec("UPDATE oauth_grants SET revoked_at=? WHERE id=?", nowISO(), g.id);
         throw new AppError("VALIDATION", "refresh token replay detected", 400);
       }
-      // Rotate: record old hash, issue new tokens.
+      const tokens = await prepareOAuthTokens();
       const now = Date.now();
-      const newAccess = generateToken("at_");
-      const newRefresh = generateToken("rt_");
-      const newAccessHash = await sha256Hex(newAccess);
-      const newRefreshHash = await sha256Hex(newRefresh);
-      await this.ctx.storage.transaction(async () => {
+      this.ctx.storage.transactionSync(() => {
+        const rotated = this.sql.exec(
+          `UPDATE oauth_grants SET access_token_hash=?, refresh_token_hash=?, access_expires_at=?, refresh_expires_at=?, updated_at=?
+           WHERE id=? AND refresh_token_hash=? AND revoked_at IS NULL AND refresh_expires_at>? RETURNING id`,
+          tokens.accessHash, tokens.refreshHash, iso(now + 3600_000), iso(now + 90 * 24 * 3600_000), iso(now),
+          g.id, hash, iso(now),
+        ).toArray();
+        if (rotated.length === 0) throw new AppError("VALIDATION", "invalid refresh token", 400);
         this.sql.exec("INSERT INTO oauth_refresh_token_history(token_hash, grant_id, expires_at) VALUES(?,?,?)", hash, g.id, g.refresh_expires_at);
-        this.sql.exec(
-          "UPDATE oauth_grants SET access_token_hash=?, refresh_token_hash=?, access_expires_at=?, refresh_expires_at=?, updated_at=? WHERE id=?",
-          newAccessHash, newRefreshHash, iso(now + 3600_000), iso(now + 90 * 24 * 3600_000), iso(now), g.id,
-        );
+        this.recordOAuthTokenUserAgent(g.id, userAgent);
       });
-      return {
-        access_token: newAccess, refresh_token: newRefresh, token_type: "Bearer",
-        expires_in: 3600, scope: g.scope,
-      };
+      return { ...tokens.response, scope: g.scope };
     }
 
     throw new AppError("OAUTH_UNSUPPORTED_GRANT", "unsupported grant_type", 400);
   }
 
-  private async issueGrant(clientId: string, userId: string, resource: string): Promise<{ id: string; response: Record<string, unknown> }> {
-    const id = newID("oauthg");
-    const access = generateToken("at_");
-    const refresh = generateToken("rt_");
-    const accessHash = await sha256Hex(access);
-    const refreshHash = await sha256Hex(refresh);
-    const now = Date.now();
+  private recordOAuthTokenUserAgent(id: string, userAgent: string): void {
+    if (!userAgent) return;
     this.sql.exec(
-      `INSERT INTO oauth_grants(id, client_id, user_id, resource, scope, access_token_hash, refresh_token_hash, access_expires_at, refresh_expires_at, created_at, updated_at)
-       VALUES(?,?,?,?,'mcp',?,?,?,?,?,?)`,
-      id, clientId, userId, resource, accessHash, refreshHash,
-      iso(now + 3600_000), iso(now + 90 * 24 * 3600_000), iso(now), iso(now),
+      `INSERT INTO oauth_grant_metadata(grant_id, user_agent, user_agent_source) VALUES(?,?,'token')
+       ON CONFLICT(grant_id) DO UPDATE SET user_agent=excluded.user_agent, user_agent_source=excluded.user_agent_source
+       WHERE oauth_grant_metadata.user_agent_source IS NOT 'mcp' AND oauth_grant_metadata.user_agent<>excluded.user_agent`,
+      id, userAgent,
     );
-    return {
-      id,
-      response: { access_token: access, refresh_token: refresh, token_type: "Bearer", expires_in: 3600, scope: "mcp" },
-    };
   }
 
-  /** Authenticate an OAuth access token -> resource. */
-  async authenticateAccess(token: string): Promise<{ userId: string; resource: string } | null> {
+  listOAuthGrants(userId: string): OAuthGrantView[] {
+    this.ensure();
+    return this.sql.exec<OAuthGrantView>(
+      `SELECT g.id, c.client_name, g.resource, g.created_at, g.refresh_expires_at, g.revoked_at,
+         COALESCE(m.label, '') AS label, COALESCE(m.user_agent, '') AS user_agent,
+         m.user_agent_source, m.last_seen_at,
+         CASE WHEN g.revoked_at IS NOT NULL THEN 'revoked'
+              WHEN g.refresh_expires_at <= ? THEN 'expired'
+              ELSE 'active' END AS status
+       FROM oauth_grants g
+       JOIN oauth_clients c ON c.id = g.client_id
+       LEFT JOIN oauth_grant_metadata m ON m.grant_id = g.id
+       WHERE g.user_id = ?
+       ORDER BY (status <> 'active'), COALESCE(m.last_seen_at, g.created_at) DESC, g.id`,
+      nowISO(), userId,
+    ).toArray();
+  }
+
+  setOAuthGrantLabel(userId: string, id: string, value: unknown): void {
+    this.ensure();
+    if (typeof value !== "string") throw new AppError("VALIDATION", "label must be a string", 400);
+    const label = value.trim();
+    if (label.length > 80 || /[\u0000-\u001f\u007f]/.test(label)) {
+      throw new AppError("VALIDATION", "label must be one line of up to 80 characters", 400);
+    }
+    const rows = this.sql.exec(
+      `INSERT INTO oauth_grant_metadata(grant_id, label)
+       SELECT id, ? FROM oauth_grants WHERE id = ? AND user_id = ?
+       ON CONFLICT(grant_id) DO UPDATE SET label = excluded.label
+       RETURNING grant_id`,
+      label, id, userId,
+    ).toArray();
+    if (rows.length === 0) throw new AppError("NOT_FOUND", "OAuth grant not found", 404);
+  }
+
+  revokeOAuthGrant(userId: string, id: string): void {
+    this.ensure();
+    const rows = this.sql.exec(
+      "UPDATE oauth_grants SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL RETURNING id",
+      nowISO(), id, userId,
+    ).toArray();
+    if (rows.length === 0 && this.sql.exec("SELECT id FROM oauth_grants WHERE id = ? AND user_id = ?", id, userId).toArray().length === 0) {
+      throw new AppError("NOT_FOUND", "OAuth grant not found", 404);
+    }
+  }
+
+  /** Authenticate an OAuth access token and record activity when used for MCP. */
+  async authenticateAccess(token: string, userAgent?: string): Promise<{ userId: string; resource: string } | null> {
     this.ensure();
     const hash = await sha256Hex(token);
-    const rows = this.sql.exec(
-      "SELECT user_id, resource, access_expires_at, revoked_at FROM oauth_grants WHERE access_token_hash=?", hash,
-    ).toArray() as unknown as { user_id: string; resource: string; access_expires_at: string; revoked_at: string | null }[];
-    const g = rows[0];
-    if (!g || g.revoked_at || Date.parse(g.access_expires_at) <= Date.now()) return null;
-    return { userId: g.user_id, resource: g.resource };
+    const [grant] = this.sql.exec<OAuthAccessRow>(
+      `SELECT g.id, g.user_id, g.resource, g.access_expires_at, g.revoked_at, m.last_seen_at, m.user_agent_source
+       FROM oauth_grants g LEFT JOIN oauth_grant_metadata m ON m.grant_id = g.id
+       WHERE g.access_token_hash = ?`,
+      hash,
+    ).toArray();
+    const now = Date.now();
+    if (!grant || grant.revoked_at || Date.parse(grant.access_expires_at) <= now) return null;
+    if (userAgent !== undefined) this.recordOAuthMcpUse(grant, userAgent.trim().slice(0, OAUTH_USER_AGENT_LIMIT), now);
+    return { userId: grant.user_id, resource: grant.resource };
+  }
+
+  private recordOAuthMcpUse(grant: OAuthAccessRow, userAgent: string, now: number): void {
+    const firstMcpUserAgent = userAgent !== "" && grant.user_agent_source !== "mcp";
+    if (!firstMcpUserAgent && grant.last_seen_at && Date.parse(grant.last_seen_at) > now - OAUTH_MCP_TOUCH_MS) return;
+    this.sql.exec(
+      `INSERT INTO oauth_grant_metadata(grant_id, user_agent, user_agent_source, last_seen_at) VALUES(?,?,?,?)
+       ON CONFLICT(grant_id) DO UPDATE SET last_seen_at = excluded.last_seen_at,
+         user_agent = COALESCE(NULLIF(excluded.user_agent, ''), oauth_grant_metadata.user_agent),
+         user_agent_source = COALESCE(excluded.user_agent_source, oauth_grant_metadata.user_agent_source)`,
+      grant.id, userAgent, userAgent ? "mcp" : null, iso(now),
+    );
   }
 
   // =========================================================================
@@ -987,6 +1090,7 @@ export class ControlDO extends DurableObject<Env> {
   async authenticateMcpRequest(opts: {
     bearerToken?: string;
     sessionToken?: string;
+    userAgent?: string;
   }): Promise<{ authorized: boolean; session?: { userId: string; username: string }; appsEnabled: boolean }> {
     this.ensure();
     const appsEnabled = await this.mcpAppsEnabled();
@@ -995,7 +1099,7 @@ export class ControlDO extends DurableObject<Env> {
       if (await this.verifyMcpToken(opts.bearerToken)) {
         return { authorized: true, appsEnabled };
       }
-      const oauth = await this.authenticateAccess(opts.bearerToken);
+      const oauth = await this.authenticateAccess(opts.bearerToken, opts.userAgent ?? "");
       if (oauth) {
         return { authorized: true, session: { userId: oauth.userId, username: "oauth-user" }, appsEnabled };
       }

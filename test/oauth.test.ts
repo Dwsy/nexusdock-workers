@@ -1,5 +1,8 @@
 import { it, expect, beforeAll } from "vitest";
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
+import type { Env } from "../src/do/ControlDO";
+import { CONTROL_SCHEMA, splitStatements } from "../src/lib/schema";
+import { sha256Hex } from "../src/lib/util";
 import worker from "../src/index";
 
 const BASE = "https://example.com";
@@ -396,4 +399,185 @@ it("consent page requires a session and a CSRF token", async () => {
     body: new URLSearchParams({ ...params, csrf_token: csrf }).toString(),
   });
   expect(foreign.status).toBe(403);
+});
+
+const grantPath = "/v1/settings/mcp/oauth-grants";
+const managedRedirect = "http://127.0.0.1/cb-managed";
+const managedVerifier = "managed-client-verifier-abcdefghijklmnopqrstuvwxyz";
+
+async function managedCode(clientId: string, resource = BASE + "/mcp"): Promise<string> {
+  const consent = consentForm({
+    response_type: "code", client_id: clientId, redirect_uri: managedRedirect,
+    code_challenge: await b64urlSha256(managedVerifier), code_challenge_method: "S256",
+    resource, decision: "allow",
+  });
+  const headers = new Headers(consent.headers);
+  headers.set("User-Agent", "ConsentBrowser/1.0");
+  const response = await call("/oauth/authorize", { ...consent, headers });
+  expect(response.status).toBe(302);
+  const code = new URL(response.headers.get("Location")!, BASE).searchParams.get("code");
+  expect(Boolean(code)).toBe(true);
+  return code!;
+}
+
+function exchangeManagedCode(clientId: string, code: string, userAgent?: string): Promise<Response> {
+  return call("/oauth/token", formRequest("/oauth/token", {
+    grant_type: "authorization_code", client_id: clientId, code,
+    redirect_uri: managedRedirect, code_verifier: managedVerifier,
+  }, userAgent ? { "User-Agent": userAgent } : {}));
+}
+
+type ManagedGrant = {
+  id: string;
+  label: string;
+  client_name: string;
+  user_agent: string;
+  user_agent_source: string | null;
+  last_seen_at: string | null;
+  status: string;
+};
+
+async function managedGrants(name: string): Promise<ManagedGrant[]> {
+  const response = await call(grantPath, { headers: adminHeaders() });
+  expect(response.status).toBe(200);
+  expect(response.headers.get("Cache-Control")).toBe("no-store");
+  const { items } = await response.json() as { items: ManagedGrant[] };
+  return items.filter((item) => item.client_name === name);
+}
+
+function mcpInitialize(accessToken: string, userAgent?: string, path = "/mcp"): Promise<Response> {
+  return call(path, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json",
+      ...(userAgent ? { "User-Agent": userAgent } : {}),
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+  });
+}
+
+it("tracks each grant separately and lets only its owner label and revoke it", async () => {
+  const name = "Management test Mac client";
+  const clientId = await registerClient(managedRedirect, name);
+  const tokenAgent = "ExampleDesktop/1.0 (Macintosh)";
+  const first = await exchangeManagedCode(clientId, await managedCode(clientId), tokenAgent);
+  expect(first.status).toBe(200);
+  const tokens = await first.json() as { access_token: string; refresh_token: string };
+  const [grant] = await managedGrants(name);
+  const second = await exchangeManagedCode(clientId, await managedCode(clientId), tokenAgent);
+  expect(second.status).toBe(200);
+  const other = await second.json() as { access_token: string };
+  expect(await managedGrants(name)).toHaveLength(2);
+  expect(grant).toMatchObject({ label: "", status: "active", user_agent: tokenAgent, user_agent_source: "token", last_seen_at: null });
+  expect(Object.keys(grant).sort()).toEqual([
+    "client_name", "created_at", "id", "label", "last_seen_at", "refresh_expires_at", "resource",
+    "revoked_at", "status", "user_agent", "user_agent_source",
+  ]);
+
+  const path = `${grantPath}/${grant.id}`;
+  const labelHeaders = adminHeaders({ "Content-Type": "application/json", "X-CSRF-Token": csrf });
+  const setLabel = (label: unknown, headers = labelHeaders) => call(path, {
+    method: "PATCH", headers, body: JSON.stringify({ label }),
+  });
+  expect((await call(grantPath, { headers: { Authorization: `Bearer ${tokens.access_token}` } })).status).toBe(401);
+  expect((await setLabel("Mac", adminHeaders({ "Content-Type": "application/json" }))).status).toBe(403);
+  expect((await setLabel("Mac", { ...labelHeaders, Origin: "https://other.example" })).status).toBe(403);
+  expect((await setLabel(42)).status).toBe(400);
+  expect((await setLabel("x".repeat(81))).status).toBe(400);
+  expect((await setLabel("  我的 Mac  ")).status).toBe(200);
+
+  const { CONTROL, CONTROL_DO_NAME } = env as unknown as Env;
+  const control = CONTROL.get(CONTROL.idFromName(CONTROL_DO_NAME || "global"));
+  expect(await control.listOAuthGrants("unrelated_user")).toEqual([]);
+  await expect(control.setOAuthGrantLabel("unrelated_user", grant.id, "another label")).rejects.toThrow("OAuth grant not found");
+  await expect(control.revokeOAuthGrant("unrelated_user", grant.id)).rejects.toThrow("OAuth grant not found");
+
+  const agent = "DesktopMcp/2.1 (Darwin)".padEnd(540, "x");
+  expect((await mcpInitialize(tokens.access_token, agent)).status).toBe(200);
+  const observed = (await managedGrants(name)).find((item) => item.id === grant.id)!;
+  expect(observed).toMatchObject({ label: "我的 Mac", user_agent: agent.slice(0, 512), user_agent_source: "mcp" });
+  expect(observed.last_seen_at).toBeTruthy();
+  expect((await mcpInitialize(tokens.access_token, "AnotherAgent/1.0")).status).toBe(200);
+  expect((await managedGrants(name)).find((item) => item.id === grant.id)).toEqual(observed);
+
+  const refresh = (refreshToken: string) => call("/oauth/token", formRequest("/oauth/token", {
+    grant_type: "refresh_token", refresh_token: refreshToken, client_id: clientId,
+  }, { "User-Agent": "TokenProxy/2.0" }));
+  const rotated = await refresh(tokens.refresh_token);
+  expect(rotated.status).toBe(200);
+  const newTokens = await rotated.json() as typeof tokens;
+  expect((await managedGrants(name)).find((item) => item.id === grant.id)).toMatchObject({
+    label: "我的 Mac", user_agent: agent.slice(0, 512), user_agent_source: "mcp",
+  });
+  expect((await setLabel("   ")).status).toBe(200);
+  expect((await call(path, { method: "DELETE", headers: adminHeaders() })).status).toBe(403);
+  const revoke = () => call(path, { method: "DELETE", headers: adminHeaders({ "X-CSRF-Token": csrf }) });
+  expect((await revoke()).status).toBe(200);
+  expect((await revoke()).status).toBe(200);
+  expect((await mcpInitialize(newTokens.access_token)).status).toBe(401);
+  expect((await refresh(newTokens.refresh_token)).status).toBe(400);
+  expect((await mcpInitialize(other.access_token)).status).toBe(200);
+  expect((await managedGrants(name)).find((item) => item.id === grant.id)).toMatchObject({ label: "", status: "revoked" });
+});
+
+it("lists grants without a reported UA and backfills them from authenticated MCP use", async () => {
+  const name = "Management test without User-Agent";
+  const clientId = await registerClient(managedRedirect, name);
+  const response = await exchangeManagedCode(clientId, await managedCode(clientId, BASE + "/mcp/manual"));
+  expect(response.status).toBe(200);
+  const tokens = await response.json() as { access_token: string };
+  const [grant] = await managedGrants(name);
+  expect(grant).toMatchObject({ user_agent: "", user_agent_source: null, last_seen_at: null });
+  expect((await mcpInitialize("invalid-access-token", "Untrusted/1.0", "/mcp/manual")).status).toBe(401);
+  expect((await mcpInitialize(tokens.access_token, undefined, "/mcp/manual")).status).toBe(200);
+  expect((await managedGrants(name))[0]).toMatchObject({ user_agent: "", user_agent_source: null });
+  expect((await mcpInitialize(tokens.access_token, "ManualClient/1.0 (macOS)", "/mcp/manual")).status).toBe(200);
+  expect((await managedGrants(name))[0]).toMatchObject({ user_agent: "ManualClient/1.0 (macOS)", user_agent_source: "mcp" });
+});
+
+it("does not list a phantom grant after concurrent code exchanges", async () => {
+  const name = "Management test concurrent exchange";
+  const clientId = await registerClient(managedRedirect, name);
+  const code = await managedCode(clientId);
+  const attempts = await Promise.all([
+    exchangeManagedCode(clientId, code, "First/1.0"),
+    exchangeManagedCode(clientId, code, "Second/1.0"),
+  ]);
+  expect(attempts.map((response) => response.status).sort()).toEqual([200, 400]);
+  const items = await managedGrants(name);
+  expect(items).toHaveLength(1);
+  expect(items[0].user_agent).toBe(attempts[0].status === 200 ? "First/1.0" : "Second/1.0");
+});
+
+it("upgrades a v3 store without invalidating its existing OAuth grant", async () => {
+  const { CONTROL } = env as unknown as Env;
+  const legacy = CONTROL.get(CONTROL.newUniqueId());
+  const access = "legacy-test-access";
+  const accessHash = await sha256Hex(access);
+  const refreshHash = await sha256Hex("legacy-test-refresh");
+  const created = new Date().toISOString();
+  const expiry = new Date(Date.now() + 600_000).toISOString();
+  const resource = BASE + "/mcp";
+  await runInDurableObject(legacy, (_instance, state) => {
+    const sql = state.storage.sql;
+    for (const statement of splitStatements(CONTROL_SCHEMA)) {
+      if (!statement.includes("oauth_grant_metadata")) sql.exec(statement);
+    }
+    sql.exec("INSERT INTO app_meta(key, value) VALUES('schema_version', '3')");
+    sql.exec("INSERT INTO users(id, username, created_at, updated_at) VALUES('owner', 'owner', ?, ?)", created, created);
+    sql.exec(
+      `INSERT INTO oauth_clients(id, client_name, redirect_uris_json, grant_types_json, response_types_json, created_at, last_used_at)
+       VALUES('client','Old client','[]','[]','[]',?,?)`,
+      created, created,
+    );
+    sql.exec(
+      `INSERT INTO oauth_grants(id, client_id, user_id, resource, access_token_hash, refresh_token_hash,
+       access_expires_at, refresh_expires_at, created_at, updated_at) VALUES('grant','client','owner',?,?,?,?,?,?,?)`,
+      resource, accessHash, refreshHash, expiry, expiry, created, created,
+    );
+  });
+
+  expect(await legacy.listOAuthGrants("owner")).toMatchObject([{ id: "grant", label: "", user_agent: "", status: "active" }]);
+  expect(await legacy.authenticateAccess(access, "LegacyClient/3.0 (macOS)")).toEqual({ userId: "owner", resource });
+  expect(await legacy.listOAuthGrants("owner")).toMatchObject([{ id: "grant", user_agent: "LegacyClient/3.0 (macOS)", user_agent_source: "mcp" }]);
 });

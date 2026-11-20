@@ -39,7 +39,11 @@ export async function handleMcpHttp(
   const hasBearer = authHeader.startsWith("Bearer ");
   const bearerToken = hasBearer ? authHeader.slice(7).trim() : undefined;
   const sessionToken = hasBearer ? undefined : (cookieValue(request, SESSION_COOKIE) || undefined);
-  const auth = await control.authenticateMcpRequest({ bearerToken, sessionToken });
+  const auth = await control.authenticateMcpRequest({
+    bearerToken,
+    sessionToken,
+    userAgent: hasBearer ? request.headers.get("User-Agent") ?? undefined : undefined,
+  });
   if (!auth.authorized) {
     const url = new URL(request.url);
     const metaSuffix = opts.manual

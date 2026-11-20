@@ -226,6 +226,7 @@ async function tokenExchange(
       redirect_uri: params.get("redirect_uri") ?? undefined,
       code_verifier: params.get("code_verifier") ?? undefined,
       resource: params.get("resource") ?? undefined,
+      userAgent: request.headers.get("User-Agent") ?? undefined,
     });
     const out = result as unknown as Record<string, unknown>;
     return json({ ...out, scope: out.scope ?? "mcp" }, 200, { "Cache-Control": "no-store" });

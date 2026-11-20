@@ -376,6 +376,13 @@ workerd 日志里的 "uncaught exception ... NXErr:..." 是 DO 抛错被路由�
   - `~/Dev/AI/agentdock` 的 `nexusbridge`、`command_nexus`、`evolution/client.go` 识别并持久化 Workers 版本与协议号，接入 `tool.call` 上游头与 `nexus-bridge/workers (...)` UA，并修复 Workers 409 `LIFECYCLE_REVISION_CONFLICT` 识别。
 - **新增测试**：`test/perf-and-linkage.test.ts` 与 `agentdock` 侧 5 项单测（`identity_test.go`、`connection_state_test.go`、`client_test.go`、`command_nexus_test.go`、`service_test.go`）。
 
+## OAuth 客户端管理（2026-11-20）
+
+- 「设置 → MCP 接入」按授权展示客户端名称、状态、User-Agent 和最近 MCP 请求。每条授权可单独设置备注和撤销。
+- ControlDO SQLite v4 通过附加表保存备注和 UA。先记录成功令牌请求的 UA，收到客户端的 MCP UA 后优先展示后者。高频请求每五分钟最多更新一次最近活动，首次采集 MCP UA 可以提前写入。
+- 如需回滚，可部署之前的 Worker 版本。附加表随数据库保留。已撤销的客户端需要重新授权。
+- 类型检查、109 个测试及 Wrangler dry-run 均通过。用本地 Workers 与模拟 macOS UA 实测备注保存和清空、独立撤销、中英文以及桌面和 390×844 暗色视图。
+
 
 
 

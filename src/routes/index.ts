@@ -200,6 +200,25 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
       return withHeaders(json(await control.updateMcpSettings(!!body.mcp_apps_enabled)), requestId);
     }
 
+    if (path === "/v1/settings/mcp/oauth-grants" && method === "GET") {
+      const ar = await requireFullSession(request, control);
+      const items = await control.listOAuthGrants(ar.session.userId);
+      return withHeaders(json({ ok: true, items }), requestId, "no-store");
+    }
+    const oauthGrantMatch = /^\/v1\/settings\/mcp\/oauth-grants\/([^/]+)$/.exec(path);
+    if (oauthGrantMatch && (method === "PATCH" || method === "DELETE")) {
+      const ar = await requireFullSession(request, control);
+      await requireCsrf(request, control, ar);
+      const grantId = oauthGrantMatch[1];
+      if (method === "PATCH") {
+        const body = await readJson(request);
+        await control.setOAuthGrantLabel(ar.session.userId, grantId, body.label);
+      } else {
+        await control.revokeOAuthGrant(ar.session.userId, grantId);
+      }
+      return withHeaders(json({ ok: true }), requestId, "no-store");
+    }
+
     // Admin: MCP access token management.
     if (path === "/v1/settings/mcp-token" && method === "GET") {
       await requireFullSession(request, control);
@@ -338,12 +357,15 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
 
     // ---- P7: Static Web UI (SPA) --------------------------------------------
     if (env.ASSETS) {
-      // Static assets: public, immutable cache (hashed filenames).
-      if (path.startsWith("/ui/assets/") || path === "/favicon.ico") {
+      // Only fingerprinted assets use immutable caching.
+      const bundledAsset = path.startsWith("/ui/assets/");
+      const uiFile = path.startsWith("/ui/") && path.includes(".");
+      if (bundledAsset || uiFile || path === "/favicon.ico") {
         const asset = await env.ASSETS.fetch(new Request(request.url, { headers: request.headers }));
         if (asset.status !== 404) {
           const h = new Headers(asset.headers);
-          if (path.startsWith("/ui/assets/")) h.set("Cache-Control", "public, max-age=31536000, immutable");
+          if (bundledAsset) h.set("Cache-Control", "public, max-age=31536000, immutable");
+          else if (uiFile) h.set("Cache-Control", "no-cache");
           return withHeaders(new Response(asset.body, { status: asset.status, headers: h }), requestId);
         }
       }
