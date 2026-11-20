@@ -170,6 +170,24 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
       return withHeaders(json({ ok: true, user_id: result.userId }), requestId);
     }
 
+    // Admin 密码重置：与 admin/init 同样的 bootstrap 鉴权（loopback 或一次性 secret）。
+    if (path === "/v1/admin/reset-password" && method === "POST") {
+      const bootstrap = env.NEXUS_ADMIN_BOOTSTRAP;
+      const auth = request.headers.get("Authorization") ?? "";
+      const presented = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+      const local = isLoopback(request);
+      if (!local && !(bootstrap && presented && presented === bootstrap)) {
+        throw new AppError("NOT_FOUND", "not found", 404);
+      }
+      const body = await readJson(request);
+      const result = await control.resetAdminPassword(
+        String(body.username ?? ""),
+        String(body.password ?? ""),
+      );
+      control.audit("auth.admin.reset_password", "system", "", "user", result.userId, "success");
+      return withHeaders(json({ ok: true, user_id: result.userId }), requestId);
+    }
+
     // Admin: MCP access page (client address + token + chat-card toggle).
     if (path === "/v1/settings/mcp" && method === "GET") {
       await requireFullSession(request, control);

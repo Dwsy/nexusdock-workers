@@ -500,6 +500,31 @@ export class ControlDO extends DurableObject<Env> {
     return { ok: true };
   }
 
+  /** Bootstrap 保护的管理员密码重置：改密并撤销该用户全部会话与 OAuth 授权。 */
+  async resetAdminPassword(username: string, next: string): Promise<{ ok: true; userId: string }> {
+    this.ensure();
+    const u = username.trim().toLowerCase();
+    const users = this.sql
+      .exec("SELECT id, username FROM users WHERE lower(username) = ? AND status = 'active'", u)
+      .toArray() as { id: string; username: string }[];
+    const found = users[0];
+    if (!found) throw new AppError("NOT_FOUND", "user not found", 404);
+
+    this.validatePassword(next, found.username);
+    const hash = await hashPassword(next);
+    const now = nowISO();
+    await this.ctx.storage.transaction(async () => {
+      this.sql.exec(
+        "UPDATE user_credentials SET password_hash = ?, must_change_password = 0, password_changed_at = ?, updated_at = ? WHERE user_id = ?",
+        hash, now, now, found.id,
+      );
+      // 与 changePassword 一致：撤销全部会话并删除 OAuth 授权。
+      this.sql.exec("UPDATE user_sessions SET revoked_at = ?, revoke_reason = 'password_change' WHERE user_id = ? AND revoked_at IS NULL", now, found.id);
+      this.sql.exec("DELETE FROM oauth_grants WHERE user_id = ?", found.id);
+    });
+    return { ok: true, userId: found.id };
+  }
+
   async listSessions(): Promise<Record<string, unknown>[]> {
     this.ensure();
     const now = nowISO();
