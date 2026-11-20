@@ -126,6 +126,35 @@ function extractBalancedObject(s: string): string {
 }
 
 /**
+ * The bundled Web UI reads diagnostics as `{ items: [...] }`, but AgentDock
+ * nodes return `{ recent_calls: [...] }`. Normalize the successful response so
+ * both shapes are present; leave error responses (4xx/5xx) untouched.
+ */
+export function normalizeDiagnosticsPayload(raw: unknown, nodeId: string): Record<string, unknown> {
+  const obj = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+  const items = Array.isArray(obj.items)
+    ? obj.items
+    : Array.isArray(obj.recent_calls) ? obj.recent_calls : [];
+  return {
+    ...obj,
+    items,
+    node_id: typeof obj.node_id === "string" && obj.node_id ? obj.node_id : nodeId,
+    count: typeof obj.count === "number" ? obj.count : items.length,
+  };
+}
+
+async function normalizeDiagnosticsResponse(proxied: Response, nodeId: string): Promise<Response> {
+  if (!proxied.ok) return proxied;
+  let raw: unknown;
+  try {
+    raw = await proxied.json();
+  } catch {
+    return proxied;
+  }
+  return json(normalizeDiagnosticsPayload(raw, nodeId), proxied.status);
+}
+
+/**
  * Route table for the runtime proxy endpoints. Returns a Response if the path
  * matched a runtime route, otherwise null so the main router can continue.
  */
@@ -144,7 +173,8 @@ export async function handleRuntimeRoute(
 
   // Diagnostics + overview have dedicated remote paths.
   if (sub === "diagnostics" && method === "GET") {
-    return proxyToNode(request, env, control, nodeId, "/internal/runtime/diagnostics");
+    const proxied = await proxyToNode(request, env, control, nodeId, "/internal/runtime/diagnostics");
+    return await normalizeDiagnosticsResponse(proxied, nodeId);
   }
   if (sub === "overview" && method === "GET") {
     return proxyToNode(request, env, control, nodeId, "/internal/runtime/overview");
