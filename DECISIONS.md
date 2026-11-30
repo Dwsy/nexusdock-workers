@@ -219,6 +219,22 @@
 
 ---
 
+## D21 · 前端自持重写，不复用 Go 版编译产物（2026-11-28）
+
+- **背景**：`public/ui/assets/index-*.js`（457 KB）与 `index-zCb3bEE0.css`（98 KB）是 Go 版 `uvwt/nexusdock` 提交 `678287e` 的编译产物，2026-11-20 原样引入，仅前置注入一行 `import "/ui/oauth-clients.js"` 并改写一处找回密码文案。取证：重新构建该提交，CSS sha256 与本仓库产物完全一致（`025514ba7db81e0d…`）。这意味着本项目 Web UI 的每一次改动都只能改压缩产物，或依赖上游继续提供源码。
+- **选择**：
+  1. **不复用、不跟随**。不拷上游 `web/`，不追上游提交。上游前端绑定 Go 版数据模型（手写 hash 路由、i18next 双语 593 条、2353 行 CSS），引入即等于在本仓库长期维护他人前端的分叉，每次上游变更都需人工裁决。
+  2. **产物降级为行为说明书**。仅用于查证「某页面展示哪些字段」「某按钮调哪个端点」；接口契约以 `src/routes/*.ts` 实际实现为准，不再以产物的取值代码为准（取代 D11/D15 的 bundle-grep 规则）。
+  3. **从零重建 `web/`**，输出到 `public/`，随后删除旧产物与 `public/ui/oauth-clients.{js,css}`。`oauth-clients` 的 253 行原生 Web Component 改写为 React 组件，挂在 Settings → MCP access。
+- **代价**：
+  - 12 个界面、约 9200 行前端工作量需重做；重建期间旧产物继续服务，存在双份维护窗口。
+  - `test/ui.test.ts` 3 条断言（`import "/ui/oauth-clients.js"`、`nexus-oauth-clients` 元素、`oauth-clients.css` 链接）预期失效并替换；结构性断言（`#root`、缓存头、CSP、`X-Frame-Options`）保留。
+  - 与上游分叉固化：上游已删的 `private_note_manage`（#73）与 evolution/lifecycle UI（#72）在本仓库继续保留，属有意为之，后续不得以「对齐上游」为由移除。
+  - 重建须遵守平台约束：CSP `script-src 'self'` 禁 CDN 与内联脚本，字体必须自托管；`/ui/assets/*` 走 1 年 immutable 缓存，文件名必须带内容 hash。
+  - 详细范围、已验证契约（含 file:line）与待决事项见 `HANDOFF-UI-REFACTOR.md`。
+
+---
+
 ## 决策原则总结
 
 1. **取证优先**：限额、字节数、平台限制都联网/实测拿硬数字，不凭记忆（D9/D6/D12）。

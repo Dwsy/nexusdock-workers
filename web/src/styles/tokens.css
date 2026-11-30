@@ -1,0 +1,125 @@
+/* NexusDock Workers design tokens — matte-neutral high-density + subtle glass chrome */
+
+:root {
+  --nx-font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Geist", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+  --nx-font-mono: "Maple Mono", "JetBrains Mono", "SFMono-Regular", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Light theme (default) */
+  --nx-bg: #f4f4f5;
+  --nx-surface: #ffffff;
+  --nx-surface-soft: #fafafa;
+  --nx-surface-hover: #f0f0f2;
+  --nx-surface-active: #e7e7ea;
+  --nx-glass: rgba(255, 255, 255, 0.78);
+  --nx-glass-border: rgba(24, 24, 27, 0.08);
+
+  --nx-line: rgba(24, 24, 27, 0.1);
+  --nx-line-strong: rgba(24, 24, 27, 0.18);
+
+  --nx-text: #141417;
+  --nx-text-soft: #3f3f46;
+  --nx-muted: #666670;
+  --nx-subtle: #8c8c96;
+
+  --nx-accent: #18181b;
+  --nx-accent-hover: #27272a;
+  --nx-accent-text: #ffffff;
+
+  --nx-success: #15803d;
+  --nx-success-bg: rgba(21, 128, 61, 0.1);
+  --nx-warning: #b45309;
+  --nx-warning-bg: rgba(180, 83, 9, 0.1);
+  --nx-danger: #b91c1c;
+  --nx-danger-bg: rgba(185, 28, 28, 0.1);
+  --nx-info: #1d4ed8;
+  --nx-info-bg: rgba(29, 78, 216, 0.1);
+
+  --nx-radius-sm: 6px;
+  --nx-radius-md: 10px;
+  --nx-radius-lg: 14px;
+  --nx-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --nx-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.08);
+
+  --nx-sidebar-w: 224px;
+  --nx-topbar-h: 52px;
+  --nx-master-w: 320px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --nx-bg: #0c0c0e;
+    --nx-surface: #141417;
+    --nx-surface-soft: #1a1a1f;
+    --nx-surface-hover: #202026;
+    --nx-surface-active: #27272e;
+    --nx-glass: rgba(20, 20, 23, 0.78);
+    --nx-glass-border: rgba(255, 255, 255, 0.09);
+
+    --nx-line: rgba(255, 255, 255, 0.09);
+    --nx-line-strong: rgba(255, 255, 255, 0.16);
+
+    --nx-text: #f4f4f5;
+    --nx-text-soft: #d4d4d8;
+    --nx-muted: #9a9aa6;
+    --nx-subtle: #6e6e7a;
+
+    --nx-accent: #f4f4f5;
+    --nx-accent-hover: #e4e4e7;
+    --nx-accent-text: #0c0c0e;
+
+    --nx-success: #4ade80;
+    --nx-success-bg: rgba(74, 222, 128, 0.12);
+    --nx-warning: #fbbf24;
+    --nx-warning-bg: rgba(251, 191, 36, 0.12);
+    --nx-danger: #f87171;
+    --nx-danger-bg: rgba(248, 113, 113, 0.13);
+    --nx-info: #60a5fa;
+    --nx-info-bg: rgba(96, 165, 250, 0.13);
+
+    --nx-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
+    --nx-shadow-md: 0 12px 32px rgba(0, 0, 0, 0.45);
+  }
+}
+
+:root[data-theme="dark"] {
+  --nx-bg: #0c0c0e;
+  --nx-surface: #141417;
+  --nx-surface-soft: #1a1a1f;
+  --nx-surface-hover: #202026;
+  --nx-surface-active: #27272e;
+  --nx-glass: rgba(20, 20, 23, 0.78);
+  --nx-glass-border: rgba(255, 255, 255, 0.09);
+
+  --nx-line: rgba(255, 255, 255, 0.09);
+  --nx-line-strong: rgba(255, 255, 255, 0.16);
+
+  --nx-text: #f4f4f5;
+  --nx-text-soft: #d4d4d8;
+  --nx-muted: #9a9aa6;
+  --nx-subtle: #6e6e7a;
+
+  --nx-accent: #f4f4f5;
+  --nx-accent-hover: #e4e4e7;
+  --nx-accent-text: #0c0c0e;
+
+  --nx-success: #4ade80;
+  --nx-success-bg: rgba(74, 222, 128, 0.12);
+  --nx-warning: #fbbf24;
+  --nx-warning-bg: rgba(251, 191, 36, 0.12);
+  --nx-danger: #f87171;
+  --nx-danger-bg: rgba(248, 113, 113, 0.13);
+  --nx-info: #60a5fa;
+  --nx-info-bg: rgba(96, 165, 250, 0.13);
+
+  --nx-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --nx-shadow-md: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

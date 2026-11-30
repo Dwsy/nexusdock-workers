@@ -13,9 +13,10 @@ An equivalent TypeScript rewrite of the Go service `github.com/uvwt/nexusdock`, 
 | `src/index.ts` | Worker entry; exports `ControlDO`, `NodeDO`, `RecallDO` |
 | `src/routes/` | HTTP routing, auth/CSRF, MCP (`/mcp`, `/mcp/manual`, `/mcp/manual/nodes/:id`), OAuth 2.0/DCR & node callback relay, runtime proxy, Recall/artifacts, AI probes, evolution lifecycle |
 | `src/do/` | `ControlDO` (auth/OAuth/nodes/audit/ops), `NodeDO` (per-node WS Hibernation & RPC), `RecallDO` (Recall/workflows/cards/private-notes/lifecycle) |
-| `src/lib/` | `schema` (`SCHEMA_VERSION = 3`), `recall-schema`, `constants`, `protocol`, `mcp-contract` (8 canonical tools), `mcp-apps` (`ui://agentdock/*`), `oauth`, `forward-headers`, `markdown-edit`, `cards`, `lifecycle`, `embedding`, `crypto`, `economy` |
-| `test/` | 20 `@cloudflare/vitest-pool-workers` suites, one theme per file |
-| `public/` | original compiled Web UI (Workers Static Assets) |
+| `src/lib/` | `schema` (`CONTROL_SCHEMA`), `recall-schema`, `constants` (`SCHEMA_VERSION = 5`), `protocol`, `mcp-contract` (8 canonical tools), `mcp-apps` (`ui://agentdock/*`), `oauth`, `forward-headers`, `markdown-edit`, `cards`, `lifecycle`, `embedding`, `crypto`, `economy` |
+| `test/` | 22 `@cloudflare/vitest-pool-workers` suites, one theme per file |
+| `web/` | Workers edition React/Vite frontend source; build with `npm run web:build` |
+| `public/` | built frontend assets served by Workers Static Assets; do not edit generated bundles by hand |
 | `scripts/` | `deploy.sh`, `init-admin.sh`, `verify-phases.sh` |
 | `docs/` | workhub-managed docs; `移植进度表.md` is the porting status table |
 | `.env.local` | local-only deployment config (git-ignored, never commit) |
@@ -40,8 +41,26 @@ bash scripts/deploy.sh   # deploy: preflight + tests + deploy + health + init
 - **Safe header & trace forwarding (D18, D20)**: `runtime.request` and `tool.call` forward lowercase whitelisted `headers` via `buildForwardHeaders()` plus W3C `traceparent`/`tracestate`. Credentials (`authorization`, `cookie`, `proxy-authorization`, `x-csrf-token`) are strictly denylisted even under `x-*` rules.
 - **OAuth 2.0 & Recall document integrity (D16, D17)**: `/oauth/authorize` must validate `client_id` + `redirect_uri` before any redirect, preserve `state` verbatim, and accept form or header CSRF; `/oauth/token` accepts `application/x-www-form-urlencoded` (and JSON) with RFC 6749 `{error, error_description}` errors. Recall edit actions (`patch`/`append`/`update_fact`/`diff`) must operate on full `frontmatter + body` (`recallDocument()`), never body-only.
 - **Cross-DO errors & RPC batching (D1, D19)**: Preserve structured errors across DO RPC via `AppError.name = "NXErr:<json>"`, `NodeRemoteError:<json>`, and `fromRpcError()` — never message-text mapping tables. Avoid `1 + N` DO RPC loops on hot paths; use batched DO methods (`authenticateMcpRequest`, `recallBatchForSemantic`, `recallLint`, `privateNoteFullStatus`).
-- **UI contracts & truthfulness (D11, D15)**: API response shapes follow what `public/ui/assets/*.js` actually reads — grep the bundle before changing fields. UI copy must stay truthful for Workers (no "host machine", no local CLI recovery command).
+- **UI contracts & truthfulness (D11, D15)**: API response shapes follow what `src/routes/*.ts` actually returns — that is the source of truth. UI copy must stay truthful for Workers (no "host machine", no local CLI recovery command).
 - **Tests & schema**: New behavior ships with a test. Schema changes use `CREATE TABLE IF NOT EXISTS` and bump `SCHEMA_VERSION`; never drop data.
+
+## Web UI ownership (D21)
+
+**The Workers edition owns its React/Vite frontend in `web/`; `public/` contains generated assets.** Do not copy or track the Go edition's frontend. Do not hand-edit generated bundles. API contracts come from `src/routes/*.ts`, and user-visible behavior belongs in `web/`.
+
+Build changes with `npm run web:build`; this writes fingerprinted assets into `public/`. Preserve these platform constraints:
+
+| Constraint | Where |
+|---|---|
+| CSP `script-src 'self'`, `style-src 'self' 'unsafe-inline'`, `font-src 'self'` — no CDN, no inline scripts; self-host any font | `src/routes/index.ts` (`withHeaders`) |
+| `/ui/assets/*` → `immutable, max-age=31536000`; other `/ui/*.{js,css}` → `no-cache`; SPA entry → `no-store` | `src/routes/index.ts` static block |
+| SPA fallback covers `/`, `/login`, `/change-password`, `/ui/*`, and any GET path without a `.` | `src/routes/index.ts` |
+| Auth = `nexus_session` cookie (`HttpOnly; SameSite=Strict`) + `X-CSRF-Token` on every non-GET/HEAD/OPTIONS + same-origin check | `src/routes/auth.ts` `requireCsrf` |
+| `GET /v1/auth/csrf` exists — use it to recover CSRF after a reload instead of forcing re-login | `src/routes/index.ts` |
+| `ECONOMY_MODE=on` bills per row written — no sub-minute polling in the UI | `wrangler.toml` |
+| Runtime paths (`/v1/runtime/nodes/{id}/*`) are unconditional passthrough; payload shape is owned by AgentDock, not Workers | `src/routes/runtime.ts` |
+
+`test/ui.test.ts` protects the React OAuth-grants panel, fingerprinted asset caching, CSP self-hosting, SPA entry structure and response security headers. Update these assertions when changing the frontend build or static asset routing.
 
 ## Security and privacy (hard rules)
 
@@ -78,9 +97,12 @@ bash scripts/deploy.sh   # deploy: preflight + tests + deploy + health + init
 - **Artifact download cap is 64 MiB**: Single-buffer preallocation + whole-file SHA-256 verification inside the 128 MiB isolate limit (D19); larger streaming requires R2 later.
 - **Stage3 background evolution worker is not implemented**: AI config, encrypted keys, connectivity probes, and node-driven `/internal/recall/lifecycle/transition` exist, but periodic server-side background evolution does not run.
 - **MCP transport & App UI**: Stateless JSON (`GET /mcp` returns 405; full SSE/sampling/roots out of scope, D8). `ui://agentdock/*` uses a lightweight ~200-line compatible renderer rather than the 88 KB upstream bundle (D16).
+- **Upstream divergence is intentional and unpinned**: the Go repo dropped `private_note_manage` (its #73) and the evolution/lifecycle UI (its #72); this repo still implements both. That is a deliberate product choice, not drift to be "corrected" — but it does mean upstream commits are not a migration guide.
 - **Private-note encryption**: Uses WebCrypto `AES-GCM-256` derived from `NEXUS_MASTER_SECRET` instead of `age`/X25519 `.keys` files (D16).
 - **Offline detection lag**: Up to one alarm window (5 min); `last_heartbeat_at` reflects freshness.
 
 ## Reference reading order
 
 `README.md` → `docs/移植进度表.md` → `DECISIONS.md` → `PROGRESS.md` → `IMPLEMENTATION.md` → `ARCHITECTURE.md` → `RESOURCE_USAGE.md`.
+
+For frontend work, `HANDOFF-UI-REFACTOR.md` records the rewrite's original scope and API evidence; check current implementation and D21 for decisions already reflected in the code.
