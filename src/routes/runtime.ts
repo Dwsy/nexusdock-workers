@@ -19,16 +19,27 @@ export async function proxyToNode(
   control: DurableObjectStub<ControlDO>,
   nodeId: string,
   remotePath: string,
-  opts: { method?: string; body?: unknown } = {},
+  opts: { method?: string; body?: unknown; diagnostics?: boolean } = {},
 ): Promise<Response> {
   const node = await control.getNode(nodeId);
   if (!node) throw new AppError("AGENTDOCK_NODE_NOT_FOUND", "node not found", 404);
 
-  const url = new URL(request.url);
-  const query: Record<string, string> = {};
-  url.searchParams.forEach((v, k) => { query[k] = v; });
+  // AgentDock decodes query as Go url.Values, including single-value keys.
+  const queryValues = new Map<string, string[]>();
+  for (const [key, value] of new URL(request.url).searchParams) {
+    const values = queryValues.get(key);
+    if (values) values.push(value);
+    else queryValues.set(key, [value]);
+  }
+  const method = opts.method ?? request.method;
+  const statuses = queryValues.get("status");
+  // The console sends status=all. AgentDock lists all tasks when status is omitted.
+  if (method === "GET" && remotePath === "/internal/runtime/tasks" && statuses?.length === 1 && statuses[0] === "all") {
+    queryValues.delete("status");
+  }
+  const query = Object.fromEntries(queryValues);
 
-  const stub = env.NODE.get(env.NODE.idFromName(nodeId));
+  const stub = env.NODE.get(env.NODE.idFromName(node.id));
   const traceparent = request.headers.get("traceparent") ?? undefined;
   const tracestate = request.headers.get("tracestate") ?? undefined;
   const body = opts.body ?? null;
@@ -37,7 +48,7 @@ export async function proxyToNode(
   let result: unknown;
   try {
     result = await stub.invoke(OP.RUNTIME_REQUEST, {
-      method: opts.method ?? request.method,
+      method,
       path: remotePath,
       query,
       headers,
@@ -45,6 +56,11 @@ export async function proxyToNode(
     }, { traceparent, tracestate });
   } catch (e) {
     throw mapNodeError(e);
+  }
+  if (opts.diagnostics) {
+    const diagnostics = normalizeDiagnosticsPayload(result, node.public_id);
+    if (diagnostics.node_id === node.id) diagnostics.node_id = node.public_id;
+    return json(diagnostics);
   }
   return json(result);
 }
@@ -143,17 +159,6 @@ export function normalizeDiagnosticsPayload(raw: unknown, nodeId: string): Recor
   };
 }
 
-async function normalizeDiagnosticsResponse(proxied: Response, nodeId: string): Promise<Response> {
-  if (!proxied.ok) return proxied;
-  let raw: unknown;
-  try {
-    raw = await proxied.json();
-  } catch {
-    return proxied;
-  }
-  return json(normalizeDiagnosticsPayload(raw, nodeId), proxied.status);
-}
-
 /**
  * Route table for the runtime proxy endpoints. Returns a Response if the path
  * matched a runtime route, otherwise null so the main router can continue.
@@ -173,8 +178,7 @@ export async function handleRuntimeRoute(
 
   // Diagnostics + overview have dedicated remote paths.
   if (sub === "diagnostics" && method === "GET") {
-    const proxied = await proxyToNode(request, env, control, nodeId, "/internal/runtime/diagnostics");
-    return await normalizeDiagnosticsResponse(proxied, nodeId);
+    return proxyToNode(request, env, control, nodeId, "/internal/runtime/diagnostics", { diagnostics: true });
   }
   if (sub === "overview" && method === "GET") {
     return proxyToNode(request, env, control, nodeId, "/internal/runtime/overview");
