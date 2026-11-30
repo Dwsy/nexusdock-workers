@@ -32,7 +32,107 @@ const TOKEN_ERROR_CODES: Record<string, string> = {
   OAUTH_UNSUPPORTED_GRANT: "unsupported_grant_type",
 };
 
-const AUTHORIZE_CSP = "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; img-src 'self' data:; object-src 'none'; script-src 'none'; style-src 'unsafe-inline'";
+const AUTHORIZE_STYLES = `
+:root {
+  color-scheme: light dark;
+  --bg: #f4f4f5;
+  --surface: #fff;
+  --surface-soft: #fafafa;
+  --hover: #f0f0f2;
+  --line: #d4d4d8;
+  --text: #141417;
+  --muted: #666670;
+  --accent: #18181b;
+  --accent-hover: #27272a;
+  --accent-text: #fff;
+  --focus: #1d4ed8;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0c0c0e;
+    --surface: #141417;
+    --surface-soft: #1a1a1f;
+    --hover: #202026;
+    --line: #3f3f46;
+    --text: #f4f4f5;
+    --muted: #9a9aa6;
+    --accent: #f4f4f5;
+    --accent-hover: #e4e4e7;
+    --accent-text: #0c0c0e;
+    --focus: #60a5fa;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  padding: clamp(24px, 10vh, 80px) 16px 24px;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.5 system-ui, sans-serif;
+}
+
+main {
+  max-width: 440px;
+  margin-inline: auto;
+  padding: 24px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+}
+
+h1 {
+  margin: 0 0 16px;
+  font-size: 20px;
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+}
+
+dl {
+  margin: 0 0 20px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-soft);
+}
+
+.detail { padding: 8px 12px; }
+.detail + .detail { border-top: 1px solid var(--line); }
+dt { color: var(--muted); font-size: 12px; }
+dd { margin: 2px 0 0; overflow-wrap: anywhere; }
+code { font: 12px/1.5 ui-monospace, monospace; }
+
+form {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+button {
+  min-width: 72px;
+  min-height: 40px;
+  padding: 6px 14px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+button:hover { background: var(--hover); }
+button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.primary { border-color: transparent; background: var(--accent); color: var(--accent-text); }
+.primary:hover { background: var(--accent-hover); }
+
+@media (max-width: 440px) {
+  main { padding: 16px; }
+  button { flex: 1; min-height: 44px; }
+}
+`;
 
 export async function handleOAuthRoute(
   request: Request,
@@ -115,19 +215,34 @@ async function authorizeGet(
   const csrf = await control.csrfToken(cookieValue(request, "nexus_session"));
   const hidden = [...authorizationValues(params).entries()]
     .map(([name, value]) => `<input type="hidden" name="${escapeAttribute(name)}" value="${escapeAttribute(value)}">`)
-    .join("\n          ");
+    .join("\n      ");
 
-  const html = `<!doctype html><html><head><meta charset="utf-8"><title>Authorize</title></head><body>
-        <h2>Authorize MCP client</h2><p>Client: ${escapeAttribute(client.name || params.client_id)}</p>
-        <p>Redirect: ${escapeAttribute(params.redirect_uri)}</p>
-        <form method="post" action="/oauth/authorize">
-          ${hidden}
-          <input type="hidden" name="csrf_token" value="${escapeAttribute(csrf)}">
-          <button type="submit" name="decision" value="allow">Allow</button>
-          <button type="submit" name="decision" value="deny">Deny</button>
-        </form></body></html>`;
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Authorize</title>
+  <style>${AUTHORIZE_STYLES}</style>
+</head>
+<body>
+  <main>
+    <h1>Authorize MCP client</h1>
+    <dl>
+      <div class="detail"><dt>Client</dt><dd>${escapeAttribute(client.name || params.client_id)}</dd></div>
+      <div class="detail"><dt>Redirect</dt><dd><code>${escapeAttribute(params.redirect_uri)}</code></dd></div>
+    </dl>
+    <form method="post" action="/oauth/authorize">
+      ${hidden}
+      <input type="hidden" name="csrf_token" value="${escapeAttribute(csrf)}">
+      <button class="primary" type="submit" name="decision" value="allow">Allow</button>
+      <button type="submit" name="decision" value="deny">Deny</button>
+    </form>
+  </main>
+</body>
+</html>`;
 
-  return new Response(html, { status: 200, headers: authorizePageHeaders() });
+  return new Response(html, { status: 200, headers: await authorizePageHeaders() });
 }
 
 async function authorizePost(
@@ -281,7 +396,10 @@ function redirectTo(location: string): Response {
   return new Response(null, { status: 302, headers: { Location: location, "Cache-Control": "no-store" } });
 }
 
-function authorizePageHeaders(): Record<string, string> {
+async function authorizePageHeaders(): Promise<Record<string, string>> {
+  // CSP hashes the exact bytes between the style tags and uses standard Base64.
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(AUTHORIZE_STYLES));
+  const styleHash = btoa(String.fromCharCode(...new Uint8Array(digest)));
   return {
     "Content-Type": "text/html; charset=utf-8",
     "Cache-Control": "no-store",
@@ -290,7 +408,7 @@ function authorizePageHeaders(): Record<string, string> {
     // Same-origin keeps a real Origin on the form POST (no-referrer makes
     // Chromium send `Origin: null`) while never leaking Referer cross-origin.
     "Referrer-Policy": "same-origin",
-    "Content-Security-Policy": AUTHORIZE_CSP,
+    "Content-Security-Policy": `default-src 'none'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; script-src 'none'; style-src 'sha256-${styleHash}'`,
   };
 }
 

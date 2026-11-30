@@ -85,6 +85,30 @@ it("discovery metadata advertises PKCE S256, DCR and resource indicators", async
   expect(body.resource_indicators_supported).toBe(true);
 });
 
+it("serves a responsive consent page with hash-authorized styles and escaped details", async () => {
+  const redirectUri = `http://127.0.0.1/callback/${"a".repeat(300)}?first=1&second=2`;
+  const clientId = await registerClient(redirectUri, "<Example & Co>");
+  const query = new URLSearchParams({
+    response_type: "code", client_id: clientId, redirect_uri: redirectUri,
+    code_challenge: await b64urlSha256("consent-style-fixture-verifier"),
+    code_challenge_method: "S256",
+  });
+  const page = await call(`/oauth/authorize?${query}`, { headers: { Cookie: adminCookie } });
+  expect(page.status).toBe(200);
+  expect(page.headers.get("Cache-Control")).toBe("no-store");
+  const html = await page.text();
+  const styles = html.match(/<style>([\s\S]+?)<\/style>/)?.[1];
+  expect(styles).toBeDefined();
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(styles));
+  const hash = btoa(String.fromCharCode(...new Uint8Array(digest)));
+  const policy = page.headers.get("Content-Security-Policy")?.split("; ");
+  expect(policy?.find((directive) => directive.startsWith("style-src "))).toBe(`style-src 'sha256-${hash}'`);
+  expect(policy).toContain("script-src 'none'");
+  expect(html).toContain('name="viewport" content="width=device-width, initial-scale=1"');
+  expect(html).toContain("&lt;Example &amp; Co&gt;");
+  expect(html).toContain(`<code>${redirectUri.replace("&", "&amp;")}</code>`);
+});
+
 it("full OAuth code flow over form-encoded requests preserves state", async () => {
   const redirectUri = "http://127.0.0.1/callback";
   const clientId = await registerClient(redirectUri);
