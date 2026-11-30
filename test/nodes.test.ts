@@ -1,6 +1,9 @@
 import { describe, it, expect, beforeAll } from "vitest";
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import worker from "../src/index";
+import type { Env } from "../src/do/ControlDO";
+import { sha256Hex } from "../src/lib/util";
+import { CONTROL_SCHEMA, splitStatements } from "../src/lib/schema";
 
 const BASE = "https://example.com";
 const USER = "admin";
@@ -76,6 +79,7 @@ describe("P2 node pairing & registry", () => {
     const paired = (await pairRes.json()) as { ok: boolean; node: { id: string; device_id: string }; device_token: string; connect_path: string };
     expect(paired.ok).toBe(true);
     expect(paired.node.device_id).toBe(deviceId);
+    expect(paired.node.id).toMatch(/^[1-9][0-9]*$/);
     expect(paired.device_token).toMatch(/^nx_/);
     expect(paired.connect_path).toBe("/v1/nodes/connect");
 
@@ -119,6 +123,16 @@ describe("P2 node pairing & registry", () => {
     })).json()) as { node: { id: string } };
     const id = paired.node.id;
 
+    const control = (env as unknown as Env).CONTROL.getByName("global");
+    const internalId = (await control.getNode(id))!.id;
+    expect((await call(`/v1/runtime/nodes/${id}`)).status).toBe(401);
+    const oldPath = `/v1/runtime/nodes/${internalId}`;
+    const old = await call(oldPath, { headers: { Cookie: admin.cookie } });
+    expect((await old.json() as { node: { id: string } }).node.id).toBe(id);
+    expect((await call(`/v1/runtime/nodes/${id}`, {
+      method: "DELETE", headers: { Cookie: admin.cookie, Origin: BASE },
+    })).status).toBe(403);
+
     const patched = await call(`/v1/runtime/nodes/${id}`, {
       method: "PATCH",
       headers: { Cookie: admin.cookie, "X-CSRF-Token": admin.csrf, Origin: BASE, "Content-Type": "application/json" },
@@ -136,6 +150,7 @@ describe("P2 node pairing & registry", () => {
     expect(deleted.status).toBe(200);
     const get = await call(`/v1/runtime/nodes/${id}`, { headers: { Cookie: admin.cookie } });
     expect(get.status).toBe(404);
+    expect((await call(oldPath, { headers: { Cookie: admin.cookie } })).status).toBe(404);
   });
 
   it("direct DO: handshake updateHello persists capabilities", async () => {
@@ -151,7 +166,8 @@ describe("P2 node pairing & registry", () => {
 
     const testEnv = env as any;
     const control = testEnv.CONTROL.get(testEnv.CONTROL.idFromName("global"));
-    await control.updateHello(paired.node.id, {
+    const { id: internalId } = await control.getNode(paired.node.id);
+    await control.updateHello(internalId, {
       device_id: deviceId,
       version: "0.9.0",
       protocol_version: "2",
@@ -167,4 +183,63 @@ describe("P2 node pairing & registry", () => {
     expect(node.version).toBe("0.9.0");
     expect((node.capabilities as string[]).length).toBe(2); // deduped
   });
+});
+
+
+it("backfills public IDs in creation order while retaining existing device credentials and state", async () => {
+  const { CONTROL } = env as unknown as Env;
+  const control = CONTROL.get(CONTROL.newUniqueId());
+  const credential = crypto.randomUUID();
+  const hash = await sha256Hex(credential);
+  await runInDurableObject(control, (_instance, state) => {
+    const sql = state.storage.sql;
+    for (const statement of splitStatements(CONTROL_SCHEMA)) {
+      if (!statement.includes("agentdock_node_public_ids")) sql.exec(statement);
+    }
+    sql.exec("INSERT INTO app_meta(key, value) VALUES('schema_version', '4')");
+    for (const [id, date] of [["node_newer", "2026-01-02"], ["node_older", "2026-01-01"], ["node_later", "2026-01-02"]]) {
+      sql.exec("INSERT INTO agentdock_devices(id, device_id, name, created_at, updated_at) VALUES(?,?,?,?,?)", id, id, id, date, date);
+    }
+    sql.exec("INSERT INTO node_online(node_id, online, generation) VALUES('node_older',1,'legacy-generation')");
+    sql.exec(
+      `INSERT INTO auth_tokens(id, subject_type, subject_id, token_kind, token_hash, scopes_json, issued_at)
+       VALUES('legacy-token','device','node_older','device_token',?,'[]','2026-01-01')`, hash,
+    );
+  });
+
+  expect(await control.getNode("1")).toMatchObject({ id: "node_older", public_id: "1", online: 1 });
+  expect(await control.getNode("node_later")).toMatchObject({ public_id: "2" });
+  expect(await control.getNode("node_newer")).toMatchObject({ public_id: "3" });
+  expect(await control.getNode("01")).toBeNull();
+  expect(await control.getNode("9223372036854775808")).toBeNull();
+  expect((await control.authenticateDeviceToken(credential))?.nodeId).toBe("node_older");
+  expect((await control.initialize()).initialized).toBe(false);
+  const { code } = await control.createPairingCode();
+  expect((await control.pair(code, "first-new-device", "New")).node.public_id).toBe("4");
+});
+
+it("allocates once per device under concurrent pairing and never reuses deleted public IDs", async () => {
+  const { CONTROL } = env as unknown as Env;
+  const control = CONTROL.get(CONTROL.newUniqueId());
+  const codes = await Promise.all(Array.from({ length: 3 }, () => control.createPairingCode()));
+  const [first, same, other] = await Promise.all([
+    control.pair(codes[0].code, "same-device", "First"),
+    control.pair(codes[1].code, "same-device", "Re-paired"),
+    control.pair(codes[2].code, "other-device", "Other"),
+  ]);
+  expect(first.node.public_id).toBe(same.node.public_id);
+  expect(first.node.id).toBe(same.node.id);
+  expect([first.node.public_id, other.node.public_id].sort()).toEqual(["1", "2"]);
+  expect((await control.authenticateDeviceToken(first.device_token))?.nodeId).toBe(first.node.id);
+  expect((await control.authenticateDeviceToken(same.device_token))?.nodeId).toBe(first.node.id);
+
+  await control.deleteNode(first.node.public_id);
+  expect(await control.getNode(first.node.public_id)).toBeNull();
+  expect(await control.getNode(first.node.id)).toBeNull();
+  expect(await control.authenticateDeviceToken(first.device_token)).toBeNull();
+  expect(await control.authenticateDeviceToken(same.device_token)).toBeNull();
+  const { code } = await control.createPairingCode();
+  const replacement = await control.pair(code, "same-device", "New pairing");
+  expect(replacement.node.public_id).toBe("3");
+  expect(replacement.node.id).not.toBe(first.node.id);
 });

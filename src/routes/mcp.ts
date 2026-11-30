@@ -1,3 +1,4 @@
+import type { NodeRecord } from "../do/ControlDO";
 import { AppError } from "../lib/errors";
 import { OP } from "../lib/constants";
 import {
@@ -201,6 +202,7 @@ function nexusToolDefinitions(appsEnabled: boolean): ToolDefinition[] {
 
 interface NodeToolGroup {
   nodeId: string;
+  publicId: string;
   nodeName: string;
   tools: Record<string, unknown>[];
 }
@@ -221,9 +223,9 @@ async function projectNodeTools(control: any, appsEnabled: boolean): Promise<Rec
       if (!name || TOOL_PRESENTATIONS.some((p) => p.name === name)) continue;
       const existing = merged.get(name);
       if (existing) {
-        if (!existing.nodeIds.includes(group.nodeId)) existing.nodeIds.push(group.nodeId);
+        if (!existing.nodeIds.includes(group.publicId)) existing.nodeIds.push(group.publicId);
       } else {
-        merged.set(name, { def: tool, nodeIds: [group.nodeId] });
+        merged.set(name, { def: tool, nodeIds: [group.publicId] });
       }
     }
   }
@@ -337,15 +339,15 @@ async function buildManualTools(control: any, pinnedNodeId?: string): Promise<Re
   const groups: NodeToolGroup[] = await control.listNodeTools();
   const merged = new Map<string, { def: Record<string, unknown>; nodeIds: string[] }>();
   for (const group of groups) {
-    if (pinnedNodeId && group.nodeId !== pinnedNodeId) continue;
+    if (pinnedNodeId && group.nodeId !== pinnedNodeId && group.publicId !== pinnedNodeId) continue;
     for (const tool of group.tools) {
       const name = typeof tool?.name === "string" ? tool.name : "";
       if (!MANUAL_TOOL_NAMES.has(name)) continue;
       const existing = merged.get(name);
       if (existing) {
-        if (!existing.nodeIds.includes(group.nodeId)) existing.nodeIds.push(group.nodeId);
+        if (!existing.nodeIds.includes(group.publicId)) existing.nodeIds.push(group.publicId);
       } else {
-        merged.set(name, { def: tool, nodeIds: [group.nodeId] });
+        merged.set(name, { def: tool, nodeIds: [group.publicId] });
       }
     }
   }
@@ -375,7 +377,10 @@ async function callManualTool(
   }
   const argNodeId = typeof args.node_id === "string" ? args.node_id.trim() : "";
   if (pinnedNodeId && argNodeId && argNodeId !== pinnedNodeId) {
-    return ok(id, toolErrorResult(`Endpoint is pinned to node ${pinnedNodeId}, not ${argNodeId}.`));
+    const node = await ctx.control.getNode(pinnedNodeId);
+    if (!node || (argNodeId !== node.id && argNodeId !== node.public_id)) {
+      return ok(id, toolErrorResult(`Endpoint is pinned to node ${node?.public_id ?? pinnedNodeId}.`));
+    }
   }
   let targetNodeId = pinnedNodeId || argNodeId;
   if (!targetNodeId) {
@@ -399,13 +404,13 @@ async function resolveManualProviderNode(control: any, toolName: string): Promis
     return { error: `No connected node provides ${toolName}. Enable manual LLM on a node first.` };
   }
   if (enabledProviders.length === 1) {
-    return { nodeId: String(enabledProviders[0].id ?? "") };
+    return { nodeId: String(enabledProviders[0].public_id ?? "") };
   }
   const onlineProviders = enabledProviders.filter((n) => n.online === 1 || n.online === true);
   if (onlineProviders.length === 1) {
-    return { nodeId: String(onlineProviders[0].id ?? "") };
+    return { nodeId: String(onlineProviders[0].public_id ?? "") };
   }
-  const candidateIds = (onlineProviders.length > 0 ? onlineProviders : enabledProviders).map((n) => String(n.id ?? ""));
+  const candidateIds = (onlineProviders.length > 0 ? onlineProviders : enabledProviders).map((n) => String(n.public_id ?? ""));
   return { error: `Multiple nodes provide ${toolName}; pass node_id (${candidateIds.join(", ")}).` };
 }
 
@@ -427,10 +432,10 @@ async function invokeNodeTool(
   const node: any = await ctx.control.getNode(nodeId);
   if (!node) return toolErrorResult(`Node ${nodeId} not found.`);
   const capabilities: string[] = Array.isArray(node.capabilities) ? node.capabilities : [];
-  if (!capabilities.includes(name)) return toolErrorResult(`Node ${nodeId} does not provide tool ${name}.`);
+  if (!capabilities.includes(name)) return toolErrorResult(`Node ${node.public_id} does not provide tool ${name}.`);
 
   try {
-    const stub = ctx.env.NODE.get(ctx.env.NODE.idFromName(nodeId));
+    const stub = ctx.env.NODE.get(ctx.env.NODE.idFromName(node.id));
     const invokeArgs: Record<string, unknown> = { tool: name, arguments: cleanArgs };
     if (ctx.forwardHeaders && Object.keys(ctx.forwardHeaders).length > 0) {
       invokeArgs.headers = ctx.forwardHeaders;
@@ -441,7 +446,7 @@ async function invokeNodeTool(
       traceparent: ctx.traceparent,
       tracestate: ctx.tracestate,
     });
-    return normalizeNodeToolResult(res);
+    return normalizeNodeToolResult(res, node);
   } catch (err) {
     return toolErrorResult(err instanceof Error ? err.message : "node tool call failed");
   }
@@ -455,9 +460,31 @@ function describeToolError(err: unknown): string {
 }
 
 /** Normalize a node's tool.call result into MCP tool result shape. */
-function normalizeNodeToolResult(res: unknown): ToolResult {
-  if (res && typeof res === "object" && "content" in res) return res as ToolResult;
-  return toolTextResult(res);
+function normalizeNodeToolResult(res: unknown, node: NodeRecord): ToolResult {
+  const publicResult = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(publicResult);
+    if (!isPlainObject(value)) return value;
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [
+      key, key === "node_id" && item === node.id ? node.public_id : publicResult(item),
+    ]));
+  };
+
+  if (!isPlainObject(res) || !("content" in res)) return toolTextResult(publicResult(res));
+  const result = res as ToolResult;
+  const structured = result.structuredContent;
+  if (isPlainObject(structured)) result.structuredContent = publicResult(structured) as Record<string, unknown>;
+  if (Array.isArray(result.content)) {
+    result.content = result.content.map((block) => {
+      if (block?.type !== "text" || typeof block.text !== "string" || !block.text.includes(node.id)) return block;
+      try {
+        const data: unknown = JSON.parse(block.text);
+        return { ...block, text: JSON.stringify(publicResult(data)) };
+      } catch {
+        return block;
+      }
+    });
+  }
+  return result;
 }
 
 async function callNexusTool(name: CanonicalToolName, args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
@@ -511,7 +538,7 @@ function deviceCapabilities(capabilities: unknown): string[] {
 async function nodeContext(node: Record<string, unknown>, ctx: ToolContext): Promise<Record<string, unknown>> {
   const nodeId = String(node.id ?? "");
   const entry: Record<string, unknown> = {
-    node_id: nodeId,
+    node_id: node.public_id,
     name: node.name,
     online: node.online === 1 || node.online === true,
     version: node.version ?? "",

@@ -1,26 +1,26 @@
-import type { Env, ControlDO } from "../do/ControlDO";
+import type { Env, ControlDO, NodeRecord } from "../do/ControlDO";
 import { AppError, json } from "../lib/errors";
 import { OP, MAX_ARTIFACT_CHUNK } from "../lib/constants";
 import { requireFullSession } from "./auth";
 
 /** Build a signed public artifact URL. Called by tool-result decoration and admin API. */
 export async function signArtifactUrl(
-  control: any,
+  control: DurableObjectStub<ControlDO>,
   publicUrl: string,
-  nodeId: string,
+  node: NodeRecord,
   artifactId: string,
   filename: string,
   sha: string,
   expiresAt: string,
 ): Promise<string> {
   const expires = String(Math.floor(Date.parse(expiresAt) / 1000));
-  const sig = await control.artifactSignature(nodeId, artifactId, filename, sha, expires);
+  const sig = await control.artifactSignature(node.id, artifactId, filename, sha, expires);
   const base = (publicUrl || "https://localhost").replace(/\/$/, "");
-  return `${base}/artifacts/public/${encodeURIComponent(nodeId)}/${encodeURIComponent(artifactId)}/${encodeURIComponent(filename)}?expires=${expires}&sha256=${sha}&sig=${sig}`;
+  return `${base}/artifacts/public/${encodeURIComponent(node.public_id)}/${encodeURIComponent(artifactId)}/${encodeURIComponent(filename)}?expires=${expires}&sha256=${sha}&sig=${sig}`;
 }
 
 /** Admin endpoint: sign an artifact URL for a node's artifact. */
-export async function handleArtifactSign(request: Request, control: any, publicUrl: string): Promise<Response> {
+export async function handleArtifactSign(request: Request, control: DurableObjectStub<ControlDO>, publicUrl: string): Promise<Response> {
   await requireFullSession(request, control);
   const body = await request.json().catch(() => ({})) as Record<string, unknown>;
   const nodeId = String(body.node_id ?? "");
@@ -29,8 +29,10 @@ export async function handleArtifactSign(request: Request, control: any, publicU
   const sha = String(body.sha256 ?? "");
   const ttl = Math.min(Number(body.ttl_seconds ?? 3600), 86400);
   if (!nodeId || !artifactId || !/^[0-9a-f]{64}$/i.test(sha)) throw new AppError("VALIDATION", "invalid artifact params", 400);
+  const node = await control.getNode(nodeId);
+  if (!node) throw new AppError("AGENTDOCK_NODE_NOT_FOUND", "node not found", 404);
   const expiresAt = new Date(Date.now() + ttl * 1000).toISOString();
-  const url = await signArtifactUrl(control, publicUrl, nodeId, artifactId, filename, sha, expiresAt);
+  const url = await signArtifactUrl(control, publicUrl, node, artifactId, filename, sha, expiresAt);
   return json({ ok: true, url, expires_at: expiresAt });
 }
 
@@ -41,7 +43,7 @@ export async function handleArtifactSign(request: Request, control: any, publicU
 export async function handleArtifactDownload(
   request: Request,
   env: Env,
-  control: any,
+  control: DurableObjectStub<ControlDO>,
   nodeId: string,
   artifactId: string,
   filename: string,
@@ -50,14 +52,12 @@ export async function handleArtifactDownload(
   const expires = url.searchParams.get("expires") ?? "";
   const sha = url.searchParams.get("sha256") ?? "";
   const sig = url.searchParams.get("sig") ?? "";
-  if (!(await control.verifyArtifactSignature(nodeId, artifactId, filename, sha, expires, sig))) {
+  const node = await control.getNode(nodeId);
+  if (!node || !(await control.verifyArtifactSignature(node.id, artifactId, filename, sha, expires, sig))) {
     throw new AppError("NOT_FOUND", "invalid or expired artifact signature", 404);
   }
 
-  const node = await control.getNode(nodeId);
-  if (!node) throw new AppError("AGENTDOCK_NODE_NOT_FOUND", "node not found", 404);
-
-  const stub = env.NODE.get(env.NODE.idFromName(nodeId));
+  const stub = env.NODE.get(env.NODE.idFromName(node.id));
   let all: Uint8Array | null = null;
   let offset = 0;
   let total = 0;

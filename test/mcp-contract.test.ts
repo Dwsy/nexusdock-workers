@@ -145,7 +145,7 @@ it("agentdock_context returns the fleet shape with node-local context and shared
   }));
   const fleet = await fleetP;
   expect(fleet.isError).toBeUndefined();
-  const node = (fleet.structuredContent.nodes as any[]).find((n) => n.node_id === nodeId);
+  const node = (fleet.structuredContent.nodes as any[]).find((n) => n.node_id === paired.node.public_id);
   expect(node).toBeTruthy();
   expect(node.os).toBe("linux");
   expect(node.arch).toBe("x64");
@@ -165,13 +165,13 @@ it("agentdock_context returns the fleet shape with node-local context and shared
   const workspaceTool = (list.result.tools as any[]).find((t) => t.name === "workspace_context");
   expect(workspaceTool).toBeTruthy();
   expect(workspaceTool.inputSchema.required).toEqual(["node_id"]);
-  expect(workspaceTool.inputSchema.properties.node_id.enum).toContain(nodeId);
+  expect(workspaceTool.inputSchema.properties.node_id.enum).toEqual([paired.node.public_id]);
   expect(workspaceTool.inputSchema.properties.workdir).toBeTruthy();
   expect(workspaceTool.outputSchema.properties.workspace_root).toBeTruthy();
 
   // Calling workspace_context routes to the node with node_id stripped.
   const workspaceP = waitFor(MSG.TOOL_INVOKE);
-  const workspaceCallP = tool("workspace_context", { node_id: nodeId, workdir: "/srv/app" });
+  const workspaceCallP = tool("workspace_context", { node_id: paired.node.public_id, workdir: "/srv/app" });
   const workspaceInvoke = await workspaceP;
   expect(workspaceInvoke.operation).toBe("tool.call");
   expect(workspaceInvoke.arguments.tool).toBe("workspace_context");

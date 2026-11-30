@@ -1,7 +1,7 @@
 import { json, errorBody, AppError } from "../lib/errors";
 import { newID } from "../lib/util";
 import { nexusIdentityHeaders } from "../lib/protocol";
-import type { Env, ControlDO } from "../do/ControlDO";
+import type { Env, ControlDO, NodeRecord } from "../do/ControlDO";
 import {
   requireSession,
   requireFullSession,
@@ -244,7 +244,8 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
         String(body.device_id ?? ""),
         String(body.name ?? ""),
       );
-      return withHeaders(json({ ok: true, ...result }, 201), requestId);
+      const { public_id, ...node } = result.node;
+      return withHeaders(json({ ok: true, ...result, node: { ...node, id: public_id } }, 201), requestId);
     }
 
     // Public: node WebSocket upgrade, authenticated by device token.
@@ -277,7 +278,7 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
     // Admin: list / get / update / delete nodes.
     if (path === "/v1/runtime/nodes" && method === "GET") {
       await requireFullSession(request, control);
-      return withHeaders(json({ ok: true, nodes: await control.listNodes() }), requestId);
+      return withHeaders(json({ ok: true, nodes: (await control.listNodes()).map(publicNode) }), requestId);
     }
 
     const nodeMatch = /^\/v1\/runtime\/nodes\/([^/]+)$/.exec(path);
@@ -287,13 +288,13 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
       if (method === "GET") {
         const node = await control.getNode(nodeId);
         if (!node) throw new AppError("AGENTDOCK_NODE_NOT_FOUND", "node not found", 404);
-        return withHeaders(json({ ok: true, node }), requestId);
+        return withHeaders(json({ ok: true, node: publicNode(node) }), requestId);
       }
       if (method === "PATCH") {
         await requireCsrf(request, control, ar);
         const body = await readJson(request);
         const node = await control.updateNode(nodeId, { name: body.name as string | undefined, enabled: body.enabled as boolean | undefined });
-        return withHeaders(json({ ok: true, node }), requestId);
+        return withHeaders(json({ ok: true, node: publicNode(node) }), requestId);
       }
       if (method === "DELETE") {
         await requireCsrf(request, control, ar);
@@ -449,4 +450,8 @@ function withHeaders(res: Response, requestId: string, cacheControl?: string): R
     applySecurityHeaders(h, requestId, cacheControl);
     return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
   }
+}
+
+function publicNode({ public_id, ...node }: NodeRecord): Record<string, unknown> {
+  return { ...node, id: public_id };
 }

@@ -1,6 +1,7 @@
 import { it, expect, beforeAll } from "vitest";
 import { env } from "cloudflare:test";
 import worker from "../src/index";
+import type { Env } from "../src/do/ControlDO";
 import { sha256Hex } from "../src/lib/util";
 import { MSG, PROTOCOL_VERSION, OP } from "../src/lib/constants";
 
@@ -36,14 +37,17 @@ function hdrs(): Record<string, string> {
 }
 
 it("signs an artifact URL and rejects tampered signatures", async () => {
+  const control = (env as unknown as Env).CONTROL.getByName("global");
+  const { code } = await control.createPairingCode();
+  const { node } = await control.pair(code, "artifact-test-node", "Artifact test");
   const sha = await sha256Hex("hello artifact");
   const res = await call("/v1/artifacts/sign", {
     method: "POST", headers: hdrs(),
-    body: JSON.stringify({ node_id: "node_test", artifact_id: "art_1", filename: "out.txt", sha256: sha, ttl_seconds: 600 }),
+    body: JSON.stringify({ node_id: node.id, artifact_id: "art_1", filename: "out.txt", sha256: sha, ttl_seconds: 600 }),
   });
   expect(res.status).toBe(200);
   const body = await res.json() as { url: string };
-  expect(body.url).toContain("/artifacts/public/node_test/art_1/out.txt");
+  expect(body.url).toContain(`/artifacts/public/${node.public_id}/art_1/out.txt`);
   expect(body.url).toContain("sig=");
 
   // Tamper sig -> public download 404.
@@ -112,26 +116,28 @@ it("full chunked artifact download validates SHA before returning bytes", async 
   const { url } = await signRes.json() as { url: string };
   const parsed = new URL(url.startsWith("http") ? url : BASE + url);
 
-  // Start download; node must answer artifact.read RPCs.
-  const downloadP = call(parsed.pathname + parsed.search);
-  const read1 = await waitFor(MSG.TOOL_INVOKE);
-  expect(read1.operation).toBe(OP.ARTIFACT_READ);
-  const half = Math.ceil(payload.length / 2);
-  const b64 = (s: string) => btoa(s);
-  client.send(JSON.stringify({
-    type: MSG.TOOL_RESULT, request_id: read1.request_id,
-    result: { artifact_id: "art_chunk", filename: "chunk.txt", size_bytes: payload.length, sha256: sha,
-      offset: 0, next_offset: half, data_base64: b64(payload.slice(0, half)), eof: false },
-  }));
-  const read2 = await waitFor(MSG.TOOL_INVOKE);
-  expect(read2.arguments.offset).toBe(half);
-  client.send(JSON.stringify({
-    type: MSG.TOOL_RESULT, request_id: read2.request_id,
-    result: { artifact_id: "art_chunk", filename: "chunk.txt", size_bytes: payload.length, sha256: sha,
-      offset: half, next_offset: payload.length, data_base64: b64(payload.slice(half)), eof: true },
-  }));
-  const res = await downloadP;
-  expect(res.status).toBe(200);
-  expect(await res.text()).toBe(payload);
+  // Both the new URL and the old path for the same signed tuple reach the existing DO.
+  expect(parsed.pathname).toBe(`/artifacts/public/${paired.node.public_id}/art_chunk/chunk.txt`);
+  for (const path of [parsed.pathname, `/artifacts/public/${nodeId}/art_chunk/chunk.txt`]) {
+    const download = call(path + parsed.search);
+    const half = Math.ceil(payload.length / 2);
+    for (const [offset, end] of [[0, half], [half, payload.length]]) {
+      const read = await waitFor(MSG.TOOL_INVOKE);
+      expect(read.operation).toBe(OP.ARTIFACT_READ);
+      expect(read.arguments.offset).toBe(offset);
+      client.send(JSON.stringify({
+        type: MSG.TOOL_RESULT, request_id: read.request_id,
+        result: { artifact_id: "art_chunk", filename: "chunk.txt", size_bytes: payload.length, sha256: sha,
+          offset, next_offset: end, data_base64: btoa(payload.slice(offset, end)), eof: end === payload.length },
+      }));
+    }
+    const res = await download;
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe(payload);
+  }
+  const expired = String(Math.floor(Date.now() / 1000) - 1);
+  const signature = await control.artifactSignature(nodeId, "art_chunk", "chunk.txt", sha, expired);
+  const expiredQuery = new URLSearchParams({ expires: expired, sha256: sha, sig: signature });
+  expect((await call(`${parsed.pathname}?${expiredQuery}`)).status).toBe(404);
   client.close();
 });

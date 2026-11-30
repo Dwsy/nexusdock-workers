@@ -162,7 +162,7 @@ it("node tool routes via NodeDO tool.call", async () => {
   const shell = (listRes.body.result.tools as any[]).find((t) => t.name === "shell");
   expect(shell).toBeTruthy();
   expect(shell.inputSchema.required).toContain("node_id");
-  expect(shell.inputSchema.properties.node_id.enum).toContain(nodeId);
+  expect(shell.inputSchema.properties.node_id.enum).toEqual([paired.node.public_id]);
   // Nexus-owned names are never duplicated by a node projection.
   expect((listRes.body.result.tools as any[]).filter((t) => t.name === "agentdock_context")).toHaveLength(1);
 
@@ -172,8 +172,9 @@ it("node tool routes via NodeDO tool.call", async () => {
   expect(invoke.arguments.tool).toBe("shell");
   expect(invoke.arguments.arguments).toEqual({ command: "echo hi" });
   expect(invoke.arguments.arguments).not.toHaveProperty("node_id");
-  client.send(JSON.stringify({ type: MSG.TOOL_RESULT, request_id: invoke.request_id, result: { content: [{ type: "text", text: "hi\n" }] } }));
+  client.send(JSON.stringify({ type: MSG.TOOL_RESULT, request_id: invoke.request_id, result: { content: [{ type: "text", text: "hi\n" }], structuredContent: { node_id: nodeId } } }));
   const res = await callP;
   expect(res.body.result.content[0].text).toBe("hi\n");
+  expect(res.body.result.structuredContent).toEqual({ node_id: paired.node.public_id });
   client.close();
 });

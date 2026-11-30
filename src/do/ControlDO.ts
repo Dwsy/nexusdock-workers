@@ -90,16 +90,27 @@ export interface Env {
  * Node rows store capabilities as JSON text. The HTTP API (and the shipped UI)
  * expects the parsed `capabilities` array, so hide the storage column.
  */
-function withNodeCapabilities(row: Record<string, unknown>): Record<string, unknown> {
-  const out = { ...row };
-  const raw = out.capabilities_json;
-  try {
-    out.capabilities = typeof raw === "string" ? JSON.parse(raw) : Array.isArray(raw) ? raw : [];
-  } catch {
-    out.capabilities = [];
+export type NodeRecord = {
+  id: string;
+  public_id: string;
+  online: number;
+  version: string;
+  capabilities: string[];
+} & Record<string, SqlStorageValue | string[]>;
+
+type NodeRow = {
+  id: string;
+  public_id: string;
+  online: number;
+  version: string;
+} & Record<string, SqlStorageValue>;
+
+function withNodeCapabilities({ capabilities_json, ...row }: NodeRow): NodeRecord {
+  let capabilities: string[] = [];
+  if (typeof capabilities_json === "string") {
+    try { capabilities = normalizeList(JSON.parse(capabilities_json)); } catch { /* malformed legacy row */ }
   }
-  delete out.capabilities_json;
-  return out;
+  return { ...row, capabilities };
 }
 
 /**
@@ -128,6 +139,12 @@ export class ControlDO extends DurableObject<Env> {
     for (const stmt of splitStatements(CONTROL_SCHEMA)) {
       this.sql.exec(stmt);
     }
+    this.sql.exec(
+      `INSERT INTO agentdock_node_public_ids(node_id)
+       SELECT d.id FROM agentdock_devices d
+       LEFT JOIN agentdock_node_public_ids p ON p.node_id = d.id
+       WHERE p.node_id IS NULL ORDER BY d.created_at, d.id`,
+    );
     this.sql.exec(
       "INSERT INTO app_meta(key, value) VALUES('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
       String(SCHEMA_VERSION),
@@ -159,7 +176,7 @@ export class ControlDO extends DurableObject<Env> {
       return { schemaVersion: SCHEMA_VERSION, initialized: false };
     }
     // CREATE IF NOT EXISTS also adds new tables to existing Workers stores.
-    await this.ctx.storage.transaction(async () => this.buildSchema());
+    this.ctx.storage.transactionSync(() => this.buildSchema());
     this.schemaReady = true;
     return { schemaVersion: SCHEMA_VERSION, initialized: true };
   }
@@ -168,7 +185,7 @@ export class ControlDO extends DurableObject<Env> {
   ensure(): void {
     if (this.schemaReady) return;
     if (this.schemaVersion() !== SCHEMA_VERSION) {
-      this.buildSchema();
+      this.ctx.storage.transactionSync(() => this.buildSchema());
     }
     this.schemaReady = true;
   }
@@ -750,7 +767,9 @@ export class ControlDO extends DurableObject<Env> {
   }
 
   async verifyArtifactSignature(nodeId: string, artifactId: string, filename: string, sha: string, expires: string, presented: string): Promise<boolean> {
-    if (Date.parse(expires) <= Date.now()) return false;
+    if (!/^[0-9]+$/.test(expires)) return false;
+    const expiresSeconds = Number(expires);
+    if (!Number.isSafeInteger(expiresSeconds) || expiresSeconds <= Math.floor(Date.now() / 1000)) return false;
     if (!/^[0-9a-f]{64}$/i.test(sha)) return false;
     const expected = await this.artifactSignature(nodeId, artifactId, filename, sha, expires);
     return constantTimeEqual(expected, presented);
@@ -1145,11 +1164,14 @@ export class ControlDO extends DurableObject<Env> {
     if (!validNodeNameLocal(n)) throw new AppError("VALIDATION", "invalid node name", 400);
 
     const codeHash = await sha256Hex(c);
+    const deviceToken = generateToken(DEVICE_TOKEN_PREFIX_LOCAL);
+    const tokenHash = await sha256Hex(deviceToken);
     const now = nowISO();
     let nodeId = "";
+    let publicId = "";
     let created = false;
 
-    await this.ctx.storage.transaction(async () => {
+    this.ctx.storage.transactionSync(() => {
       // Atomic single-use consumption. RETURNING gives the actually affected rows —
       // rowsWritten in DO SQLite is cumulative per transaction and not reliable here.
       const consumed = this.sql.exec(
@@ -1172,22 +1194,24 @@ export class ControlDO extends DurableObject<Env> {
            VALUES(?,?,?,1,?,?)`,
           nodeId, did, n, now, now,
         );
+        this.sql.exec("INSERT INTO agentdock_node_public_ids(node_id) VALUES(?)", nodeId);
         created = true;
       }
+      publicId = this.sql.exec<{ id: string }>(
+        "SELECT CAST(public_id AS TEXT) AS id FROM agentdock_node_public_ids WHERE node_id = ?", nodeId,
+      ).one().id;
+      this.sql.exec(
+        `INSERT INTO auth_tokens(id, subject_type, subject_id, token_kind, token_hash, scopes_json, issued_at)
+         VALUES(?, 'device', ?, 'device_token', ?, '[]', ?)`,
+        newID("tok"), nodeId, tokenHash, now,
+      );
     });
-
-    const deviceToken = generateToken(DEVICE_TOKEN_PREFIX_LOCAL);
-    const tokenHash = await sha256Hex(deviceToken);
-    this.sql.exec(
-      `INSERT INTO auth_tokens(id, subject_type, subject_id, token_kind, token_hash, scopes_json, issued_at)
-       VALUES(?, 'device', ?, 'device_token', ?, '[]', ?)`,
-      newID("tok"), nodeId, tokenHash, nowISO(),
-    );
 
     this.audit("agentdock.pair", "device", nodeId, "node", nodeId, "success", { device_id: did, created });
     return {
       node: {
         id: nodeId,
+        public_id: publicId,
         device_id: did,
         name: n,
         enabled: true,
@@ -1286,10 +1310,10 @@ export class ControlDO extends DurableObject<Env> {
     const now = nowISO();
     this.sql.exec(
       `INSERT INTO node_online(node_id, online, connected_at, last_heartbeat_at, generation)
-       VALUES(?,1,?,?,?)
+       SELECT id, 1, ?, ?, ? FROM agentdock_devices WHERE id = ? AND enabled = 1
        ON CONFLICT(node_id) DO UPDATE SET online=1, connected_at=excluded.connected_at,
          last_heartbeat_at=excluded.last_heartbeat_at, generation=excluded.generation`,
-      nodeId, now, now, generation,
+      now, now, generation, nodeId,
     );
   }
 
@@ -1303,25 +1327,33 @@ export class ControlDO extends DurableObject<Env> {
 
   // ---- node CRUD / listing ---------------------------------------------------
 
-  async listNodes(): Promise<Record<string, unknown>[]> {
+  async listNodes(): Promise<NodeRecord[]> {
     this.ensure();
     const rows = this.sql
-      .exec(
-        `SELECT d.*, COALESCE(o.online,0) AS online, o.last_heartbeat_at
-         FROM agentdock_devices d LEFT JOIN node_online o ON o.node_id = d.id
+      .exec<NodeRow>(
+        `SELECT d.*, CAST(p.public_id AS TEXT) AS public_id, COALESCE(o.online,0) AS online, o.last_heartbeat_at
+         FROM agentdock_devices d JOIN agentdock_node_public_ids p ON p.node_id = d.id
+         LEFT JOIN node_online o ON o.node_id = d.id
          ORDER BY d.created_at DESC`,
       )
       .toArray();
     return rows.map((r) => withNodeCapabilities(r));
   }
 
-  async getNode(nodeId: string): Promise<Record<string, unknown> | null> {
+  async getNode(nodeId: string): Promise<NodeRecord | null> {
     this.ensure();
+    return this.findNode(nodeId);
+  }
+
+  private findNode(nodeId: string): NodeRecord | null {
+    const publicId = /^[1-9][0-9]{0,18}$/.test(nodeId);
+    const match = publicId ? "p.public_id = ? AND CAST(p.public_id AS TEXT) = ?" : "d.id = ?";
     const rows = this.sql
-      .exec(
-        `SELECT d.*, COALESCE(o.online,0) AS online FROM agentdock_devices d
-         LEFT JOIN node_online o ON o.node_id = d.id WHERE d.id = ?`,
-        nodeId,
+      .exec<NodeRow>(
+        `SELECT d.*, CAST(p.public_id AS TEXT) AS public_id, COALESCE(o.online,0) AS online
+         FROM agentdock_devices d JOIN agentdock_node_public_ids p ON p.node_id = d.id
+         LEFT JOIN node_online o ON o.node_id = d.id WHERE ${match}`,
+        ...(publicId ? [nodeId, nodeId] : [nodeId]),
       )
       .toArray();
     if (!rows[0]) return null;
@@ -1332,22 +1364,23 @@ export class ControlDO extends DurableObject<Env> {
    * Tool descriptors published by each enabled node in its last node.hello.
    * Used by the MCP tools/list projection so clients can discover node tools.
    */
-  async listNodeTools(): Promise<{ nodeId: string; nodeName: string; tools: Record<string, unknown>[] }[]> {
+  async listNodeTools(): Promise<{ nodeId: string; publicId: string; nodeName: string; tools: Record<string, unknown>[] }[]> {
     this.ensure();
     const rows = this.sql
       .exec(
-        `SELECT d.id AS node_id, d.name AS node_name, t.descriptors_json
-         FROM agentdock_devices d
+        `SELECT d.id AS node_id, CAST(p.public_id AS TEXT) AS public_id, d.name AS node_name, t.descriptors_json
+         FROM agentdock_devices d JOIN agentdock_node_public_ids p ON p.node_id = d.id
          LEFT JOIN agentdock_tool_contracts t ON t.node_id = d.id
          WHERE d.enabled = 1
          ORDER BY d.created_at ASC`,
       )
-      .toArray() as unknown as { node_id: string; node_name: string; descriptors_json: string | null }[];
+      .toArray() as unknown as { node_id: string; public_id: string; node_name: string; descriptors_json: string | null }[];
     return rows.map((r) => {
       let tools: unknown = [];
       try { tools = JSON.parse(r.descriptors_json ?? "[]"); } catch { tools = []; }
       return {
         nodeId: r.node_id,
+        publicId: r.public_id,
         nodeName: r.node_name,
         tools: Array.isArray(tools) ? (tools as Record<string, unknown>[]) : [],
       };
@@ -1386,10 +1419,11 @@ export class ControlDO extends DurableObject<Env> {
     return rows[0] ?? null;
   }
 
-  async updateNode(nodeId: string, patch: { name?: string; enabled?: boolean }): Promise<Record<string, unknown>> {
+  async updateNode(nodeId: string, patch: { name?: string; enabled?: boolean }): Promise<NodeRecord> {
     this.ensure();
-    const node = await this.getNode(nodeId);
+    const node = this.findNode(nodeId);
     if (!node) throw new AppError("AGENTDOCK_NODE_NOT_FOUND", "node not found", 404);
+    nodeId = node.id;
     const now = nowISO();
     if (patch.name !== undefined) {
       if (!validNodeNameLocal(patch.name)) throw new AppError("VALIDATION", "invalid node name", 400);
@@ -1399,17 +1433,21 @@ export class ControlDO extends DurableObject<Env> {
       this.sql.exec("UPDATE agentdock_devices SET enabled=?, updated_at=? WHERE id=?", patch.enabled ? 1 : 0, now, nodeId);
       if (!patch.enabled) this.sql.exec("UPDATE node_online SET online=0 WHERE node_id=?", nodeId);
     }
-    return (await this.getNode(nodeId))!;
+    return this.findNode(nodeId)!;
   }
 
   async deleteNode(nodeId: string): Promise<{ ok: true }> {
     this.ensure();
-    await this.ctx.storage.transaction(async () => {
+    this.ctx.storage.transactionSync(() => {
+      const node = this.findNode(nodeId);
+      if (!node) return;
+      nodeId = node.id;
       this.sql.exec("DELETE FROM agentdock_tool_contracts WHERE node_id=?", nodeId);
       this.sql.exec("DELETE FROM agentdock_ui_resources WHERE node_id=?", nodeId);
       this.sql.exec("DELETE FROM agentdock_bridge_capabilities WHERE node_id=?", nodeId);
       this.sql.exec("DELETE FROM node_online WHERE node_id=?", nodeId);
       this.sql.exec("UPDATE auth_tokens SET revoked_at=? WHERE subject_type='device' AND subject_id=? AND revoked_at IS NULL", nowISO(), nodeId);
+      this.sql.exec("DELETE FROM agentdock_node_public_ids WHERE node_id=?", nodeId);
       this.sql.exec("DELETE FROM agentdock_devices WHERE id=?", nodeId);
     });
     return { ok: true };
@@ -1439,6 +1477,7 @@ function bytesToHex(b: Uint8Array): string {
 export interface PairResult {
   node: {
     id: string;
+    public_id: string;
     device_id: string;
     name: string;
     enabled: boolean;

@@ -20,6 +20,7 @@ let adminCookie = "";
 
 interface NodeHarness {
   nodeId: string;
+  publicId: string;
   client: WebSocket;
   close: () => void;
 }
@@ -110,6 +111,7 @@ async function connectManualNode(
 
   return {
     nodeId,
+    publicId: paired.node.public_id,
     client,
     close: () => { try { client.close(1000, "test done"); } catch { /* ignore */ } },
   };
@@ -196,11 +198,11 @@ it("/mcp/manual exposes only llm_wait & llm_submit, supports single-node auto-ro
     expect(tools.map((t) => t.name)).toEqual(["llm_submit", "llm_wait"]);
     const waitTool = tools.find((t) => t.name === "llm_wait")!;
     // Single node: node_id stays optional so copied single-tool prompt works verbatim.
-    expect(waitTool.inputSchema.properties.node_id.enum).toEqual([node.nodeId]);
+    expect(waitTool.inputSchema.properties.node_id.enum).toEqual([node.publicId]);
     expect(waitTool.inputSchema.required).toEqual([]);
 
     // 3. Pinned endpoint omits node_id from inputSchema completely.
-    const pinnedList = await mcpRpc(`/mcp/manual/nodes/${encodeURIComponent(node.nodeId)}`, "tools/list", {});
+    const pinnedList = await mcpRpc(`/mcp/manual/nodes/${encodeURIComponent(node.publicId)}`, "tools/list", {});
     const pinnedWait = (pinnedList.result.tools as Record<string, any>[]).find((t) => t.name === "llm_wait")!;
     expect(pinnedWait.inputSchema.properties.node_id).toBeUndefined();
 
@@ -215,14 +217,14 @@ it("/mcp/manual exposes only llm_wait & llm_submit, supports single-node auto-ro
     expect(waitRes.result.content).toHaveLength(2);
     expect(waitRes.result.content[1]).toEqual({ type: "image", data: "AQID", mimeType: "image/png" });
 
-    // 6. Standard /mcp endpoint ALSO exposes and invokes llm_submit cleanly.
+    // 6. Standard /mcp advertises the tools. A pinned public route also accepts the old ID.
     const mainList = await mcpRpc("/mcp", "tools/list", {});
     const mainNames = (mainList.result.tools as Record<string, any>[]).map((t) => t.name);
     expect(mainNames).toContain("llm_wait");
     expect(mainNames).toContain("llm_submit");
     expect(mainNames).toContain("read_file");
 
-    const subRes = await mcpRpc("/mcp", "tools/call", {
+    const subRes = await mcpRpc(`/mcp/manual/nodes/${node.publicId}`, "tools/call", {
       name: "llm_submit",
       arguments: {
         node_id: node.nodeId,

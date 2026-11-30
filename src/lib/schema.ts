@@ -161,6 +161,11 @@ CREATE TABLE IF NOT EXISTS agentdock_devices (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS agentdock_node_public_ids (
+  public_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  node_id TEXT NOT NULL UNIQUE REFERENCES agentdock_devices(id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS agentdock_pairing_codes (
   id TEXT PRIMARY KEY,
   code_hash TEXT NOT NULL UNIQUE,

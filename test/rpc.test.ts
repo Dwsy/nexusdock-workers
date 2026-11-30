@@ -129,10 +129,9 @@ it("forwards allow-listed request headers and strips credentials", async () => {
 
   const invoke = await node.waitFor(MSG.TOOL_INVOKE);
   expect(invoke.operation).toBe("runtime.request");
-  // Existing semantics are untouched by the new field.
   expect(invoke.arguments.method).toBe("POST");
   expect(invoke.arguments.path).toBe("/internal/runtime/tasks");
-  expect(invoke.arguments.query).toEqual({ foo: "bar" });
+  expect(invoke.arguments.query).toEqual({ foo: ["bar"] });
   expect(invoke.arguments.body).toEqual({ title: "forwarded" });
 
   const headers = invoke.arguments.headers as Record<string, string>;

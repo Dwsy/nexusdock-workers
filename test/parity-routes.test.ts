@@ -27,6 +27,7 @@ function jsonHeaders(): Record<string, string> {
 
 interface ClientHarness {
   nodeId: string;
+  publicId: string;
   deviceToken: string;
   client: WebSocket;
   waitFor: (type: string) => Promise<any>;
@@ -63,7 +64,7 @@ async function connectNode(deviceId: string, capabilities: string[]): Promise<Cl
     },
   }));
   await readyP;
-  return { nodeId, deviceToken: paired.device_token, client, waitFor };
+  return { nodeId, publicId: paired.node.public_id, deviceToken: paired.device_token, client, waitFor };
 }
 
 beforeAll(async () => {
@@ -294,7 +295,7 @@ it("MCP OAuth node callback validates parameters and forwards to the node", asyn
   expect(wrongNode.status).toBe(404);
 
   const invokeP = node.waitFor(MSG.TOOL_INVOKE);
-  const callbackP = call("/oauth/mcp/nodes/" + node.nodeId + "/callback?state=state-1&code=code-1&iss=https%3A%2F%2Fid.example");
+  const callbackP = call("/oauth/mcp/nodes/" + node.publicId + "/callback?state=state-1&code=code-1&iss=https%3A%2F%2Fid.example");
   const invoke = await invokeP;
   expect(invoke.operation).toBe("runtime.request");
   expect(invoke.arguments.method).toBe("POST");
