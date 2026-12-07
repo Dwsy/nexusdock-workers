@@ -2,103 +2,108 @@
 
 [English](./README.md) | 简体中文
 
-把 Go 版 [uvwt/nexusdock](https://github.com/uvwt/nexusdock) 用 TypeScript 等价重写，跑在 Cloudflare Workers 上。渐进式实现，每个阶段都可运行、可验证。
+将 Go 版 [uvwt/nexusdock](https://github.com/uvwt/nexusdock) 以 TypeScript 等价重写并运行在 **Cloudflare Workers** 上，同时附带零外部依赖的 **Go 配套 CLI（`cli/` — `nexusdock-cli`）**，支持节点与策略管理、MCP 节点工具调用、JSONL 交互/批处理管道以及 Codemode（`run_code`）编排。
 
 文档导航：
-- **[docs/移植进度表.md](./docs/移植进度表.md)** — 移植进度表：逐阶段状态、7 条验收、已知差异
-- **[DECISIONS.md](./DECISIONS.md)** — 决策日志（15 条）：背景 → 选项 → 选择 → 取证依据 → 代价（"为什么这么写"看这份）
-- **[PROGRESS.md](./PROGRESS.md)** — 完整进度：P0–P10、线上运维、所有踩坑
-- [IMPLEMENTATION.md](./IMPLEMENTATION.md) — 功能实现清单：逐阶段列源码/核心代码/测试/验证命令
-- [ARCHITECTURE.md](./ARCHITECTURE.md) — 架构设计与 Go→Workers 机制映射
-- [RESOURCE_USAGE.md](./RESOURCE_USAGE.md) — 资源消耗取证 + 节省模式（写入 -90%，11→115 节点）
+- **[cli/README.zh-CN.md](./cli/README.zh-CN.md)**（[English](./cli/README.md)）— Go 配套 CLI（`nexusdock-cli`）：节点管理、Tool 调用、JSONL 交互与 Codemode（`run_code`）
+- **[docs/移植进度表.md](./docs/移植进度表.md)** — 移植进度表：逐阶段状态、验收项与已知差异
+- **[DECISIONS.md](./DECISIONS.md)** — 架构与工程决策日志（D1–D24）：背景 → 选项 → 选择 → 取证依据 → 代价
+- **[PROGRESS.md](./PROGRESS.md)** — 完整阶段记录、线上运维与踩坑总结
+- **[IMPLEMENTATION.md](./IMPLEMENTATION.md)** — 各阶段源码、核心契约、测试与验证命令
+- **[ARCHITECTURE.md](./ARCHITECTURE.md)** — 架构设计与 Go → Workers 机制映射
+- **[RESOURCE_USAGE.md](./RESOURCE_USAGE.md)** — 资源消耗实测与节省模式（写入 −90%，11 → 115 节点）
 
 ## 架构
 
-- **Worker**（`src/index.ts`、`src/routes/`）：路由分发、认证、MCP Streamable HTTP、静态 UI
-- **ControlDO**：账号/session/OAuth/节点注册表/配对码/MCP token/审计（单实例，强一致）
-- **NodeDO**（每节点一个）：WebSocket Hibernation 长连接、pending RPC、心跳 alarm、Artifact 分块
-- **RecallDO**：Recall/workflow/private-notes/lifecycle 索引与内容（DO SQLite）
+- **Worker（`src/index.ts`、`src/routes/`）**：HTTP 路由、认证与 CSRF、MCP Streamable HTTP（`/mcp`、`/mcp/manual`、`/mcp/manual/nodes/:id`）、OAuth 2.0 / DCR、节点 Runtime 透传代理、云端工具策略（`/v1/settings/tools`）、服务器图标（`serverInfo.icons` + favicon/manifest）以及静态 Web UI
+- **ControlDO**：账号、会话、OAuth 授权、节点注册表、配对码、MCP Token、云端工具 Profile 与审计日志（单实例强一致 DO SQLite）
+- **NodeDO**（每节点一个）：WebSocket Hibernation 长连接、pending RPC、心跳 alarm 与 Artifact 分块传输
+- **RecallDO**：Recall 文档、工作流模板、卡片、加密私密笔记与生命周期记录（DO SQLite）
+- **Web UI（`web/` → `public/`）**：Workers 独立维护的 React/Vite 管理后台，通过 `npm run web:build` 构建
+- **Go 配套 CLI（`cli/`）**：零外部依赖的 `nexusdock-cli`，同时对接 `/v1/*` 控制面 API 与无状态 `/mcp` JSON-RPC 2.0
+
+## Go 配套 CLI（`nexusdock-cli`）
+
+在 `cli/` 目录编译或安装到 `GOPATH/bin`：
+
+```bash
+cd cli
+make build          # 生成 ./bin/nexusdock-cli
+make install        # 安装到 $(go env GOPATH)/bin/nexusdock-cli
+make test-race      # 运行 go test -race -v ./...
+```
+
+核心能力：
+- **集群与节点管理**：多 Profile 配置（`config set/show/use`）、管理员登录自动缓存 Session/CSRF 与 MCP Token（`login`/`logout`/`token`）、节点全生命周期管理（`nodes list/get/pair-code/enable/disable/rename/delete/overview/diagnostics/runtime`）、云端工具策略切换（`policy list/enable/disable/save/activate`）。
+- **节点 Tool 发现与调用**：`context`、`tools list/search/inspect/call`、`call <tool> --arg k=v` 与动态 MCP 封装（`mcp search/inspect/call/raw`），支持按节点名称反查或在单在线节点时自动解析 `node_id`。
+- **Codemode（`run_code`）**：内联异步 JS（`run '...'`）、单表达式简写（`run -e '...'`）、脚本文件与标准输入（`run -f script.js` / `run -`）、`--prelude` 公共前置脚本、内置模板（`codemode templates`）、`--dry-run` 预览以及按目标节点生成 TypeScript `tools.*` 类型声明（`codemode schema`）。
+- **JSONL 交互 / 批处理模式**：通过 `nexusdock-cli jsonl [--concurrency N] [--fail-fast]` 从 stdin 读取逐行 JSON 指令并即时输出按 `id` 关联的单行 JSONL 响应。
+
+```bash
+# 快速上手
+nexusdock-cli config set --url https://<your-worker>
+nexusdock-cli login --username admin --password '<password>'
+nexusdock-cli nodes list
+nexusdock-cli --node mac call bash --arg cmd="uname -a"
+nexusdock-cli --node mac run -e '(await tools.bash({cmd: args.c, execution_mode: "sync"})).stdout.trim()' --arg c="go version"
+printf '{"id":"1","op":"health"}\n{"id":"2","op":"nodes.list"}\n' | nexusdock-cli jsonl --concurrency 2
+```
+
+完整命令与 JSONL 协议说明见 [cli/README.zh-CN.md](./cli/README.zh-CN.md)。
 
 ## 本地开发
 
 ```bash
 npm install
-npm run typecheck       # 类型检查
-npm test                # vitest-pool-workers，76 个测试
-npm run verify:phases   # 逐阶段验证：13/13 项独立通过
-npm run dev             # wrangler dev（local）
+npm run typecheck       # TypeScript 类型检查
+npx vitest run          # @cloudflare/vitest-pool-workers 测试套件
+npm run verify:phases   # 逐阶段独立验证（13/13）
+npm run web:build       # 重新构建 Web UI 到 public/
+npm run dev             # 本地 wrangler dev（loopback PUBLIC_URL）
 ```
 
 ## 部署（从空账号到线上可用）
 
-前提：`npx wrangler login`，且 `wrangler.toml` 的 `name` 是可用的 Worker 名。
+前提：已执行 `npx wrangler login`，且 `wrangler.toml` 中的 `name` 为可用的 Worker 名称。
 
 ```bash
-cp .env.example .env.local   # 填写 NEXUS_PUBLIC_URL（已被 git 忽略）
+cp .env.example .env.local   # 填写 NEXUS_PUBLIC_URL（已被 git 忽略，切勿提交）
 bash scripts/deploy.sh
 ```
 
-脚本按顺序做：登录态检查 → `typecheck` + 全量测试 → 通过 `wrangler deploy --var` 注入 `PUBLIC_URL` → 生成 `NEXUS_MASTER_SECRET`（已存在则保留）→ 部署 → 轮询 `/health` `/ready` → 未初始化则进入 `scripts/init-admin.sh`（凭证本地输入）→ 登录验证 → 删除一次性 `NEXUS_ADMIN_BOOTSTRAP`。
+`scripts/deploy.sh` 自动执行：登录态检查 → `typecheck` + 全量测试 → 通过 `wrangler deploy --var` 注入 `PUBLIC_URL` → 缺失时自动生成 `NEXUS_MASTER_SECRET` → 部署 → 轮询 `/health` 与 `/ready` → 未初始化时运行 `scripts/init-admin.sh` → 验证登录 → 删除一次性 `NEXUS_ADMIN_BOOTSTRAP` secret。
 
 手工等价步骤：
 
 ```bash
-# 主密钥（HMAC/AES 签名与加密根密钥；只写一次，之后不可见）
+# 主密钥（HMAC/AES 根密钥；只写不可读）
 printf '%s' "$(openssl rand -hex 32)" | npx wrangler secret put NEXUS_MASTER_SECRET
-# 可选：固定 MCP token（不设则首次访问自动生成并存 DO）
+# 可选：固定 MCP Token（不设则由 ControlDO 自动生成）
 printf '%s' "$(openssl rand -hex 32)" | npx wrangler secret put MCP_ACCESS_TOKEN
-# PUBLIC_URL 由 deploy.sh 从 .env.local 读取，再用 --var 注入
+# PUBLIC_URL 每次部署通过 --var 注入
 npx wrangler deploy --var "PUBLIC_URL:https://your-domain.example"
 bash scripts/init-admin.sh
 ```
 
-> 忘记密码：Workers 版没有「主机内恢复命令」。确需重置只能删除该 Worker（会清空全部 DO 数据）后重新部署并初始化。
+> 密码重置：Workers 版没有宿主机本地恢复命令，可通过一次性 `NEXUS_ADMIN_BOOTSTRAP` secret 调用 `/v1/admin/reset-password` 重置，或重建 Worker。
 
-## 使用
+## 使用说明
 
-1. 打开 `https://<your-worker>`，用管理员账号登录。
-   - 首次初始化走 `POST /v1/admin/init`（bootstrap secret，或本地 loopback 开发路径）。
-2. 设置 → 系统与节点 → 创建配对码。
-3. 在 AgentDock 节点上执行 `agentdock nexus pair --endpoint https://<your-worker> --code <code>`。
-4. AI 客户端接入 MCP：`https://<your-worker>/mcp`，用 MCP Access Token（Bearer）或 OAuth。
+1. 访问 `https://<your-worker>` 并使用管理员账号登录。
+2. 在 **设置 → 系统与节点** 生成配对码（或使用 `nexusdock-cli nodes pair-code`）。
+3. 在 AgentDock 节点执行：`agentdock nexus pair --endpoint https://<your-worker> --code <code>`。
+4. 在 AI 客户端接入 MCP：`https://<your-worker>/mcp`，支持 Bearer MCP Access Token 或 OAuth 2.0（DCR + PKCE S256）。
+   - 手动 LLM 桥接接口独立隔离在 `/mcp/manual` 与 `/mcp/manual/nodes/:id`。
+   - 可在 **设置 → 工具策略**（`/v1/settings/tools`）或通过 `nexusdock-cli policy` 精细控制 `/mcp` 暴露的工具白名单与 Profile。
+   - 可在 **设置 → MCP 接入 → OAuth 客户端** 查看应用名称、User-Agent、最近请求时间并添加备注或单独撤销授权。
 
-在 **设置 → MCP 接入 → OAuth 客户端** 查看每次授权的应用名称、User-Agent、授权时间和最近一次 MCP 请求。可以为每条授权添加备注，也可以单独撤销。已有授权的 User-Agent 会在客户端后续发送请求时补录。
+MCP 暴露 8 个核心规范工具（`agentdock_context`、`workspace_context`、`recall_search`、`recall_read`、`recall_write`、`recall_maintain`、`private_note_manage`、`workflow_template_manage`）以及所有已连接节点上报的工具（按 `node_id` 经 WebSocket 路由）。
 
-MCP 工具：`agentdock-protocol/mcpcontract` 的 8 个 canonical 工具——`agentdock_context`、`workspace_context`、`recall_search`、`recall_read`、`recall_write`、`recall_maintain`、`private_note_manage`、`workflow_template_manage`——以及各节点上报的透传工具（带 `node_id` 参数，经 WebSocket 路由）。`workspace_context` 由节点提供，Nexus 按自己的输入契约重发布。`mcp_apps_enabled` 打开时同时提供 `ui://agentdock/*` MCP App 资源。
+## 与 Go 原版的差异（已知取舍）
 
-## 与原版的差异（已知取舍）
-
-- **密码哈希**：PBKDF2-SHA256(100k，workerd 上限) 替代 argon2id（Workers 无 Argon2），格式标注算法便于迁移。
-- **存储**：全部落 Durable Object SQLite，无文件系统/R2（大向量 blob 后续可加 R2）。
-- **加密备份**：WebCrypto AES-GCM 替代 age/X25519。
-- **Artifact**：完整签名 + 分块 + SHA 校验；单文件上限 512MB（Workers 响应流限制）。
-- **Web UI**：复用原版编译产物（`public/`），API 形状以它实际读取的字段为准。
-- **OAuth**：完整 DCR + PKCE S256 + refresh rotation + 重放检测。
-- **会话/审计迁移**：全新部署从空库开始，不兼容旧 Go 库的数据文件。
-
-## 首次部署与初始化
-
-部署地址不写进仓库：把公开域名填到本地 `.env.local`（参考 `.env.example`，已被 git 忽略），然后：
-
-```bash
-bash scripts/deploy.sh
-```
-
-需要设置的 secrets：`NEXUS_MASTER_SECRET`（deploy.sh 自动生成并保留）、可选的 `MCP_ACCESS_TOKEN`；一次性 `NEXUS_ADMIN_BOOTSTRAP` 只在初始化期间存在，成功后由 `init-admin.sh` 删除。`PUBLIC_URL` 每次部署通过 `--var` 注入。
-
-单独初始化管理员（密码本地输入，不经过任何第三方）：
-
-```bash
-bash scripts/init-admin.sh
-```
-
-脚本会：检查状态 → 输入或自动生成 bootstrap → 写入 Cloudflare secret → 设置账号密码 → 调 `/v1/admin/init` → 验证登录 → 删除 bootstrap secret。
-
-> Workers 没有「主机」：初始化走 `/v1/admin/init`，不要在本机找 `admin init` 命令。
-
-## 验证状态
-
-typecheck ✅ · **76 测试全绿（16 个测试文件）** · `npm run verify:phases` 13/13 项独立通过 · wrangler dry-run ✅ · 真实部署且线上闭环实测：initialized=true、管理员登录 HTTP 200、session 有效、`/v1/system/status` ok。
-真实节点闭环（线上 + 本地 wrangler dev + AgentDock core）：pair 201 → WS 握手 → tool.call → runtime.request 全部跑通，详见 PROGRESS.md。
-
-线上踩坑已记录：PBKDF2 硬上限 100000（D6）；前端误导文案（D11/D15）；pair 必须 201 与 alarm 误杀（D14）。
+- **密码哈希**：使用 PBKDF2-SHA256（100k 轮，workerd 上限）替代 argon2id；哈希串内保留算法标识便于后续平滑迁移。
+- **存储**：全部落在 Durable Object SQLite（无本地文件系统或 R2；持久化向量重建接口明确返回 `501`）。
+- **私密笔记加密**：基于 `NEXUS_MASTER_SECRET` 派生的 WebCrypto `AES-GCM-256`，替代 `age`/X25519 `.keys` 文件。
+- **Artifact 下载**：支持签名 URL、分块读取与 SHA-256 校验；受 Workers 128 MiB isolate 内存限制，单次下载缓冲上限为 64 MiB。
+- **MCP 传输**：无状态 HTTP POST JSON（`GET /mcp` 返回 `405`）；`ui://agentdock/*` 采用轻量兼容渲染器。
+- **OAuth 2.0**：完整支持 DCR、PKCE S256、Refresh Token 轮换与重放检测。

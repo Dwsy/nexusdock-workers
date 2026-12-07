@@ -2,103 +2,108 @@
 
 English | [简体中文](./README.zh-CN.md)
 
-An equivalent TypeScript rewrite of [uvwt/nexusdock](https://github.com/uvwt/nexusdock), running on Cloudflare Workers. Implemented in verifiable stages; every stage can be run and tested independently.
+An equivalent TypeScript rewrite of [uvwt/nexusdock](https://github.com/uvwt/nexusdock) running on **Cloudflare Workers**, paired with a zero-dependency **Go companion CLI (`cli/` — `nexusdock-cli`)** for node management, MCP tool invocation, JSONL streaming pipelines, and Codemode (`run_code`) execution.
 
 Documentation:
+- **[cli/README.md](./cli/README.md)** ([简体中文](./cli/README.zh-CN.md)) — Companion Go CLI (`nexusdock-cli`): node management, tool calls, JSONL interactive/batch mode, and Codemode (`run_code`)
 - **[docs/移植进度表.md](./docs/移植进度表.md)** — porting progress table (Chinese): stage-by-stage status, acceptance checklist, and known gaps
-- **[DECISIONS.md](./DECISIONS.md)** — decision log (15 entries): context → options → choice → evidence → cost ("why it is built this way")
-- **[PROGRESS.md](./PROGRESS.md)** — full progress: P0–P10, online operations, every pitfall
-- [IMPLEMENTATION.md](./IMPLEMENTATION.md) — what was implemented per stage: source files, key code, tests, verification commands
-- [ARCHITECTURE.md](./ARCHITECTURE.md) — architecture and Go → Workers mechanism mapping
-- [RESOURCE_USAGE.md](./RESOURCE_USAGE.md) — resource measurements and economy mode (−90% writes, 11 → 115 nodes)
+- **[DECISIONS.md](./DECISIONS.md)** — architecture & design decision log (D1–D24): context → options → choice → evidence → cost
+- **[PROGRESS.md](./PROGRESS.md)** — full stage log, online operations, and pitfalls
+- **[IMPLEMENTATION.md](./IMPLEMENTATION.md)** — source files, key contracts, tests, and verification commands
+- **[ARCHITECTURE.md](./ARCHITECTURE.md)** — architecture and Go → Workers mechanism mapping
+- **[RESOURCE_USAGE.md](./RESOURCE_USAGE.md)** — resource measurements and economy mode (−90% writes, 11 → 115 nodes)
 
 ## Architecture
 
-- **Worker** (`src/index.ts`, `src/routes/`): routing, authentication, MCP Streamable HTTP, static UI
-- **ControlDO**: accounts / sessions / OAuth / node registry / pairing codes / MCP token / audit (single instance, strongly consistent)
-- **NodeDO** (one per node): WebSocket Hibernation, pending RPC, heartbeat alarm, artifact chunks
-- **RecallDO**: Recall / workflow / private-notes / lifecycle index and content (DO SQLite)
+- **Worker (`src/index.ts`, `src/routes/`)**: HTTP routing, auth/CSRF, MCP Streamable HTTP (`/mcp`, `/mcp/manual`, `/mcp/manual/nodes/:id`), OAuth 2.0/DCR, runtime proxy, cloud tool policy (`/v1/settings/tools`), server icons (`serverInfo.icons` + favicon/manifest), and static Web UI
+- **ControlDO**: accounts, sessions, OAuth grants, node registry, pairing codes, MCP token, cloud tool profiles, and audit log (single strongly-consistent DO SQLite)
+- **NodeDO** (one per node): WebSocket Hibernation bridge, pending RPC, heartbeat alarm, and artifact chunked transfer
+- **RecallDO**: Recall documents, workflow templates, cards, encrypted private notes, and lifecycle records (DO SQLite)
+- **Web UI (`web/` → `public/`)**: React/Vite management console built with `npm run web:build`
+- **Companion Go CLI (`cli/`)**: zero-dependency Go CLI (`nexusdock-cli`) speaking both the `/v1/*` control-plane API and stateless `/mcp` JSON-RPC 2.0
 
-## Local development
+## Companion Go CLI (`nexusdock-cli`)
+
+Build or install the companion CLI from `cli/`:
+
+```bash
+cd cli
+make build          # outputs ./bin/nexusdock-cli
+make install        # installs into $(go env GOPATH)/bin/nexusdock-cli
+make test-race      # runs go test -race -v ./...
+```
+
+Core capabilities:
+- **Management**: multi-profile config (`config set/show/use`), admin login with automatic CSRF & MCP token capture (`login`/`logout`/`token`), node lifecycle (`nodes list/get/pair-code/enable/disable/rename/delete/overview/diagnostics/runtime`), and cloud tool policy (`policy list/enable/disable/save/activate`).
+- **Node Tool Invocation**: `context`, `tools list/search/inspect/call`, `call <tool> --arg k=v`, and dynamic MCP helpers (`mcp search/inspect/call/raw`) with automatic `node_id` resolution by node name or single online node.
+- **Codemode (`run_code`)**: inline async JS (`run '...'`), single-expression shorthand (`run -e '...'`), script files & stdin (`run -f script.js` / `run -`), reusable `--prelude` files, built-in templates (`codemode templates`), `--dry-run`, and TypeScript `tools.*` declaration generation (`codemode schema`).
+- **JSONL Interactive & Batch Mode**: pipe newline-delimited JSON commands into `nexusdock-cli jsonl [--concurrency N] [--fail-fast]` to stream 1-line JSONL responses correlated by `id`.
+
+```bash
+# Quick example
+nexusdock-cli config set --url https://<your-worker>
+nexusdock-cli login --username admin --password '<password>'
+nexusdock-cli nodes list
+nexusdock-cli --node mac call bash --arg cmd="uname -a"
+nexusdock-cli --node mac run -e '(await tools.bash({cmd: args.c, execution_mode: "sync"})).stdout.trim()' --arg c="go version"
+printf '{"id":"1","op":"health"}\n{"id":"2","op":"nodes.list"}\n' | nexusdock-cli jsonl --concurrency 2
+```
+
+See [cli/README.md](./cli/README.md) for the full command and JSONL protocol reference.
+
+## Local Development
 
 ```bash
 npm install
-npm run typecheck       # type check
-npm test                # vitest-pool-workers, 76 tests
-npm run verify:phases   # stage-by-stage verification: 13/13
-npm run dev             # wrangler dev (local)
+npm run typecheck       # TypeScript type check
+npx vitest run          # @cloudflare/vitest-pool-workers suite
+npm run verify:phases   # stage-by-stage verification (13/13)
+npm run web:build       # rebuild Web UI assets into public/
+npm run dev             # local wrangler dev with loopback PUBLIC_URL
 ```
 
-## Deployment (empty account → working deployment)
+## Deployment (Empty Account → Working Deployment)
 
-Prerequisites: `npx wrangler login`; the `name` in `wrangler.toml` must be an available Worker name.
+Prerequisites: `npx wrangler login`, and an available Worker `name` in `wrangler.toml`.
 
 ```bash
-cp .env.example .env.local   # set NEXUS_PUBLIC_URL (git-ignored)
+cp .env.example .env.local   # set NEXUS_PUBLIC_URL (git-ignored, never commit)
 bash scripts/deploy.sh
 ```
 
-The script performs: login check → `typecheck` + full test suite → inject `PUBLIC_URL` via `wrangler deploy --var` → create `NEXUS_MASTER_SECRET` if missing → deploy → poll `/health` and `/ready` → run `scripts/init-admin.sh` when the instance is not initialized → verify login → delete the one-time `NEXUS_ADMIN_BOOTSTRAP` secret.
+`scripts/deploy.sh` runs: login check → `typecheck` + full test suite → inject `PUBLIC_URL` via `wrangler deploy --var` → create `NEXUS_MASTER_SECRET` if missing → deploy → poll `/health` and `/ready` → run `scripts/init-admin.sh` if uninitialized → verify login → delete the one-time `NEXUS_ADMIN_BOOTSTRAP` secret.
 
 Manual equivalent:
 
 ```bash
-# Master key (HMAC/AES root; write-only, never readable again)
+# Master key (HMAC/AES root; write-only)
 printf '%s' "$(openssl rand -hex 32)" | npx wrangler secret put NEXUS_MASTER_SECRET
-# Optional: fixed MCP token (auto-generated in the DO if omitted)
+# Optional fixed MCP token (auto-generated in ControlDO if omitted)
 printf '%s' "$(openssl rand -hex 32)" | npx wrangler secret put MCP_ACCESS_TOKEN
-# PUBLIC_URL is read from .env.local by deploy.sh and passed with --var
+# PUBLIC_URL is passed at deploy time via --var
 npx wrangler deploy --var "PUBLIC_URL:https://your-domain.example"
 bash scripts/init-admin.sh
 ```
 
-> Password recovery: the Workers edition has no on-host recovery command. Resetting requires deleting the Worker (which wipes all DO data), redeploying, and initializing again.
+> Password recovery: the Workers edition has no local host CLI recovery command. Use `/v1/admin/reset-password` with the one-time `NEXUS_ADMIN_BOOTSTRAP` secret, or redeploy a fresh Worker.
 
 ## Usage
 
 1. Open `https://<your-worker>` and sign in with the administrator account.
-   - The first admin is created through `POST /v1/admin/init` (bootstrap secret or loopback during development).
-2. Settings → System & nodes → create a pairing code.
-3. On the AgentDock node: `agentdock nexus pair --endpoint https://<your-worker> --code <code>`.
-4. Connect an AI client to MCP at `https://<your-worker>/mcp` using a Bearer MCP Access Token or OAuth.
+2. Go to **Settings → System & nodes** and generate a pairing code (or run `nexusdock-cli nodes pair-code`).
+3. On your AgentDock node: `agentdock nexus pair --endpoint https://<your-worker> --code <code>`.
+4. Connect an AI client to `https://<your-worker>/mcp` using a Bearer MCP Access Token or OAuth 2.0 (DCR + PKCE S256).
+   - Manual LLM bridge endpoints are isolated on `/mcp/manual` and `/mcp/manual/nodes/:id`.
+   - Manage exposed `/mcp` tools and saved profiles under **Settings → Tool policy** (`/v1/settings/tools`) or via `nexusdock-cli policy`.
+   - Manage OAuth grants (app name, User-Agent, last request, custom labels, revocation) under **Settings → MCP access → OAuth clients**.
 
-Under **Settings → MCP access → OAuth clients**, view each grant's app name, User-Agent, authorization time, and latest MCP request. You can label or revoke each grant individually. Existing grants gain a User-Agent when the client next reports one.
+MCP exposes the 8 canonical tools (`agentdock_context`, `workspace_context`, `recall_search`, `recall_read`, `recall_write`, `recall_maintain`, `private_note_manage`, `workflow_template_manage`) plus all node-published tools routed by `node_id` over WebSocket.
 
-MCP tools: the 8 canonical tools from `agentdock-protocol/mcpcontract` — `agentdock_context`, `workspace_context`, `recall_search`, `recall_read`, `recall_write`, `recall_maintain`, `private_note_manage`, `workflow_template_manage` — plus node tools projected from each connected node (routed with `node_id` over the node WebSocket). `workspace_context` is published by nodes and republished under the Nexus input profile. MCP App resources (`ui://agentdock/*`) are served when `mcp_apps_enabled` is on.
+## Differences from the Go Edition (Known Trade-offs)
 
-## Differences from the Go edition (known trade-offs)
-
-- **Password hashing**: PBKDF2-SHA256 (100k iterations, workerd's hard cap) instead of argon2id; the algorithm is encoded in the hash format for future migration.
-- **Storage**: everything lives in Durable Object SQLite; no filesystem or R2 (R2 can be added later for oversized vector blobs).
-- **Encrypted backups**: WebCrypto AES-GCM instead of age/X25519.
-- **Artifacts**: signed URLs, chunked reads, SHA verification; 512 MB per-file cap due to Workers response limits.
-- **Web UI**: the original compiled frontend is reused (`public/`); API shapes follow the fields it actually reads.
-- **OAuth**: full DCR + PKCE S256 + refresh rotation + replay detection.
-- **Session/audit migration**: fresh deployments start from an empty database; legacy Go data files are not imported.
-
-## First deployment and initialization
-
-The public origin is never written into the repository. Put it in `.env.local` (see `.env.example`, git-ignored), then:
-
-```bash
-bash scripts/deploy.sh
-```
-
-Secrets: `NEXUS_MASTER_SECRET` (generated once by `deploy.sh`), `MCP_ACCESS_TOKEN` (optional); the one-time `NEXUS_ADMIN_BOOTSTRAP` exists only during initialization and is deleted afterwards. `PUBLIC_URL` is passed to each deployment with `--var`.
-
-Initialize the administrator separately (credentials are entered locally, never sent to a third party):
-
-```bash
-bash scripts/init-admin.sh
-```
-
-The script checks status → asks for or generates a bootstrap token → writes the Cloudflare secret → prompts for the account and password → calls `/v1/admin/init` → verifies login → deletes the bootstrap secret.
-
-> Workers has no "host": initialization goes through `/v1/admin/init`; there is no local `admin init` command to look for.
-
-## Verification status
-
-typecheck ✅ · **76 tests green (16 files)** · `npm run verify:phases` 13/13 · `wrangler deploy --dry-run` ✅ · deployed and verified online: initialized=true, admin login HTTP 200, valid session, `/v1/system/status` ok.
-Real-node loop (wrangler dev + AgentDock core): pair 201 → WebSocket handshake → tool.call → runtime.request all pass. See PROGRESS.md.
-
-Known online pitfalls: workerd's PBKDF2 cap of 100000 (D6); misleading frontend copy (D11/D15); pairing must return 201 and the alarm must not kill healthy sockets (D14).
+- **Password hashing**: PBKDF2-SHA256 (100k iterations, workerd's hard cap) instead of argon2id; the algorithm prefix is stored in the hash for future migration.
+- **Storage**: Durable Object SQLite (no filesystem or R2; persistent vector reindexing endpoints explicitly return `501`).
+- **Encrypted private notes**: WebCrypto `AES-GCM-256` derived from `NEXUS_MASTER_SECRET` instead of `age`/X25519 `.keys` files.
+- **Artifacts**: signed URLs, chunked transfers, SHA-256 verification; 64 MiB download buffer cap within the 128 MiB isolate memory limit.
+- **MCP transport**: stateless JSON over HTTP POST (`GET /mcp` returns `405`); `ui://agentdock/*` uses a lightweight compatible renderer.
+- **OAuth 2.0**: full DCR + PKCE S256 + refresh token rotation + replay detection.
