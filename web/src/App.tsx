@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { apiRequest, setCsrfToken, setUnauthorizedHandler } from "./api/client";
 import type { NodeRecord, SessionInfo } from "./api/types";
+import { currentReturnTo, DEFAULT_RETURN_TO } from "./auth-return";
 import { Shell, type RouteKey } from "./components/Shell";
 import { LoadingState } from "./components/StateViews";
 import { ChangePasswordPage } from "./pages/ChangePasswordPage";
@@ -108,6 +109,16 @@ export function App() {
     }
   }, [session, loadNodes]);
 
+  // The worker lands every consent flow on /login?return_to=…, even when the
+  // browser is already signed in. Without this the SPA would just render the
+  // console at /login and the grant would never be offered.
+  useEffect(() => {
+    if (booting || !session || session.mustChangePassword || session.must_change_password) return;
+    if (pathState !== "login") return;
+    const pending = currentReturnTo();
+    if (pending !== DEFAULT_RETURN_TO) window.location.replace(pending);
+  }, [booting, session, pathState]);
+
   const handleLogout = async () => {
     try {
       await apiRequest("/v1/auth/logout", { method: "POST" });
@@ -130,15 +141,29 @@ export function App() {
   }
 
   if (!session) {
+    const returnTo = currentReturnTo();
     return (
       <LoginPage
         onLoggedIn={(nextSession) => {
           setSession(nextSession);
           if (nextSession.mustChangePassword || nextSession.must_change_password) {
+            // Keep the pending destination on the URL so the forced password
+            // change can hand the browser back to it.
+            if (returnTo !== DEFAULT_RETURN_TO) {
+              window.location.assign(`/change-password?return_to=${encodeURIComponent(returnTo)}`);
+              return;
+            }
             navigate("change-password");
-          } else {
-            navigate("overview");
+            return;
           }
+          // `return_to` is a full same-origin path (an OAuth consent URL, for
+          // one) that the client router cannot represent — hand it back to the
+          // browser instead of collapsing it into a route key.
+          if (returnTo !== DEFAULT_RETURN_TO) {
+            window.location.assign(returnTo);
+            return;
+          }
+          navigate("overview");
         }}
       />
     );
@@ -150,8 +175,14 @@ export function App() {
       <ChangePasswordPage
         forced={mustChange}
         onCancel={mustChange ? undefined : () => navigate("settings")}
-        onSuccess={() => {
+        onSuccess={(returnTo) => {
           setSession(null);
+          // Finish the flow the session was interrupted for instead of
+          // dropping the browser on a bare login screen.
+          if (returnTo !== DEFAULT_RETURN_TO) {
+            window.location.assign(returnTo);
+            return;
+          }
           navigate("login");
         }}
       />

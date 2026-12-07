@@ -55,7 +55,7 @@ Build changes with `npm run web:build`; this writes fingerprinted assets into `p
 | CSP `script-src 'self'`, `style-src 'self' 'unsafe-inline'`, `font-src 'self'` — no CDN, no inline scripts; self-host any font | `src/routes/index.ts` (`withHeaders`) |
 | `/ui/assets/*` → `immutable, max-age=31536000`; other `/ui/*.{js,css}` → `no-cache`; SPA entry → `no-store` | `src/routes/index.ts` static block |
 | SPA fallback covers `/`, `/login`, `/change-password`, `/ui/*`, and any GET path without a `.` | `src/routes/index.ts` |
-| Auth = `nexus_session` cookie (`HttpOnly; SameSite=Strict`) + `X-CSRF-Token` on every non-GET/HEAD/OPTIONS + same-origin check | `src/routes/auth.ts` `requireCsrf` |
+| Auth = `nexus_session` cookie (`HttpOnly; SameSite=Lax`) + `X-CSRF-Token` on every non-GET/HEAD/OPTIONS + same-origin check | `src/routes/auth.ts` `requireCsrf` |
 | `GET /v1/auth/csrf` exists — use it to recover CSRF after a reload instead of forcing re-login | `src/routes/index.ts` |
 | `ECONOMY_MODE=on` bills per row written — no sub-minute polling in the UI | `wrangler.toml` |
 | Runtime paths (`/v1/runtime/nodes/{id}/*`) are unconditional passthrough; payload shape is owned by AgentDock, not Workers | `src/routes/runtime.ts` |

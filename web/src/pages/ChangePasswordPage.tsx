@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { ArrowLeft, Languages } from "lucide-react";
 import { apiRequest, setCsrfToken } from "../api/client";
+import { currentReturnTo } from "../auth-return";
 import { ErrorBanner } from "../components/StateViews";
 import { useI18n } from "../i18n";
 
@@ -11,9 +12,10 @@ export function ChangePasswordPage({
 }: {
   forced: boolean;
   onCancel?: () => void;
-  onSuccess: () => void;
+  onSuccess: (returnTo: string) => void;
 }) {
   const { t, toggleLocale } = useI18n();
+  const [returnTo] = useState(() => currentReturnTo());
   const [current, setCurrent] = useState("");
   const [next, setNext] = useState("");
   const [confirm, setConfirm] = useState("");
@@ -42,7 +44,7 @@ export function ChangePasswordPage({
         body: { current, next },
       });
       setCsrfToken(null);
-      onSuccess();
+      onSuccess(returnTo);
     } catch (err) {
       setError(err);
     } finally {

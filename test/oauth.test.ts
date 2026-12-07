@@ -605,3 +605,39 @@ it("upgrades a v3 store without invalidating its existing OAuth grant", async ()
   expect(await legacy.authenticateAccess(access, "LegacyClient/3.0 (macOS)")).toEqual({ userId: "owner", resource });
   expect(await legacy.listOAuthGrants("owner")).toMatchObject([{ id: "grant", user_agent: "LegacyClient/3.0 (macOS)", user_agent_source: "mcp" }]);
 });
+
+// A consent flow starts in the client's browser, not ours: /oauth/authorize is
+// reached by a top-level navigation from a third-party consent screen. If the
+// session cookie is SameSite=Strict the browser withholds it, and the flow can
+// never get past /login.
+it("session cookie survives a cross-site top-level navigation to the consent page", async () => {
+  const login = await call("/v1/auth/login", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username: USER, password: PASS }),
+  });
+  expect(login.headers.get("Set-Cookie")).toContain("SameSite=Lax");
+  expect(login.headers.get("Set-Cookie")).not.toContain("SameSite=Strict");
+});
+
+it("sends an unauthenticated consent request to login with the full authorization URL", async () => {
+  const redirectUri = "http://127.0.0.1/callback";
+  const clientId = await registerClient(redirectUri);
+  const query = new URLSearchParams({
+    response_type: "code", client_id: clientId, redirect_uri: redirectUri,
+    code_challenge: await b64urlSha256("unauthenticated-consent-verifier-0001"),
+    code_challenge_method: "S256", state: "state-keep-me",
+  });
+  const res = await call(`/oauth/authorize?${query}`);
+  expect(res.status).toBe(302);
+  const location = res.headers.get("Location")!;
+  expect(location.startsWith("/login?return_to=")).toBe(true);
+
+  // The return target has to round-trip the whole authorization request,
+  // including state and the PKCE challenge, or the grant cannot be completed.
+  const returnTo = new URLSearchParams(location.split("?")[1]).get("return_to")!;
+  const parsed = new URL(returnTo, BASE);
+  expect(parsed.pathname).toBe("/oauth/authorize");
+  expect(parsed.searchParams.get("state")).toBe("state-keep-me");
+  expect(parsed.searchParams.get("client_id")).toBe(clientId);
+  expect(parsed.searchParams.get("code_challenge_method")).toBe("S256");
+});

@@ -72,12 +72,19 @@ export async function requireCsrf(request: Request, control: DurableObjectStub<C
   if (!valid) throw new AppError("CSRF_FAILED", "invalid csrf token", 403);
 }
 
+/**
+ * `SameSite=Lax` rather than `Strict`: the OAuth consent flow is reached by a
+ * top-level navigation from a third-party consent screen, and under `Strict`
+ * the browser drops the session cookie on that navigation, so `/oauth/authorize`
+ * bounces to /login in a loop instead of showing the consent form. Lax still
+ * keeps the cookie off cross-site subrequests and form POSTs.
+ */
 export function sessionCookieHeader(token: string, remember: boolean, secure: boolean): string {
   const attrs = [
     `${SESSION_COOKIE}=${token}`,
     "Path=/",
     "HttpOnly",
-    "SameSite=Strict",
+    "SameSite=Lax",
   ];
   if (secure) attrs.push("Secure");
   if (remember) {
@@ -88,7 +95,7 @@ export function sessionCookieHeader(token: string, remember: boolean, secure: bo
 }
 
 export function clearCookieHeader(secure: boolean): string {
-  const attrs = [`${SESSION_COOKIE}=`, "Path=/", "HttpOnly", "SameSite=Strict", "Max-Age=0"];
+  const attrs = [`${SESSION_COOKIE}=`, "Path=/", "HttpOnly", "SameSite=Lax", "Max-Age=0"];
   if (secure) attrs.push("Secure");
   return attrs.join("; ");
 }

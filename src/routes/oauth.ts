@@ -12,7 +12,7 @@ import {
   rejectRepeatedParams,
   type AuthorizationParams,
 } from "../lib/oauth";
-import { cookieValue, requireFullSession } from "./auth";
+import { cookieValue, requireSession, type AuthedRequest } from "./auth";
 
 /**
  * OAuth 2.0 authorization server for MCP clients.
@@ -205,12 +205,8 @@ async function authorizeGet(
   const client = await verifiedClient(control, params);
   if (client instanceof Response) return client;
 
-  let ar;
-  try {
-    ar = await requireFullSession(request, control);
-  } catch {
-    return loginRedirect(params);
-  }
+  const ar = await consentSession(request, control, params);
+  if (ar instanceof Response) return ar;
 
   const csrf = await control.csrfToken(cookieValue(request, "nexus_session"));
   const hidden = [...authorizationValues(params).entries()]
@@ -273,12 +269,8 @@ async function authorizePost(
   const clientOrError = await verifiedClient(control, params);
   if (clientOrError instanceof Response) return clientOrError;
 
-  let ar;
-  try {
-    ar = await requireFullSession(request, control);
-  } catch {
-    return loginRedirect(params);
-  }
+  const ar = await consentSession(request, control, params);
+  if (ar instanceof Response) return ar;
 
   // Browsers submit the CSRF token as a form field; API callers may send the
   // header instead. Both are accepted, the value is verified either way.
@@ -387,9 +379,37 @@ function paramErrorResponse(err: unknown): Response {
   return oauthErrorResponse(400, "invalid_request", message);
 }
 
+/**
+ * Resolve the consenting browser's session, or the redirect that gets it one.
+ *
+ * A session that still owes a password change goes to /change-password first —
+ * and carries the consent URL along, or every client would come back to a
+ * password prompt with no way to finish the grant. Mirrors `oauthAuthorize` in
+ * the Go edition's `internal/httpx/oauth.go`.
+ */
+async function consentSession(
+  request: Request,
+  control: DurableObjectStub<ControlDO>,
+  params: AuthorizationParams,
+): Promise<AuthedRequest | Response> {
+  let ar: AuthedRequest;
+  try {
+    ar = await requireSession(request, control);
+  } catch {
+    return loginRedirect(params);
+  }
+  if (ar.session.mustChangePassword) {
+    return redirectTo("/change-password?return_to=" + encodeURIComponent(consentPath(params)));
+  }
+  return ar;
+}
+
+function consentPath(params: AuthorizationParams): string {
+  return "/oauth/authorize?" + authorizationValues(params).toString();
+}
+
 function loginRedirect(params: AuthorizationParams): Response {
-  const returnTo = "/oauth/authorize?" + authorizationValues(params).toString();
-  return redirectTo("/login?return_to=" + encodeURIComponent(returnTo));
+  return redirectTo("/login?return_to=" + encodeURIComponent(consentPath(params)));
 }
 
 function redirectTo(location: string): Response {
