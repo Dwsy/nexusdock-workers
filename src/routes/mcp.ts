@@ -35,6 +35,7 @@ import { applyMarkdownPatch, unifiedDiff, updateMarkdownFacts } from "../lib/mar
 import { buildFrontmatter } from "../lib/frontmatter";
 import { isAllowedRecallPath } from "../lib/recall-schema";
 import { embedTexts } from "../lib/embedding";
+import { serverInfoIcons } from "../lib/icons";
 
 /**
  * Rules shared by every AgentDock node. Ported from
@@ -150,7 +151,13 @@ async function dispatch(
       return ok(id, {
         protocolVersion: MCP_PROTOCOL_VERSION,
         capabilities: { tools: { listChanged: false }, resources: { subscribe: false, listChanged: false } },
-        serverInfo: { name: "nexusdock", version: "0.1.0-workers" },
+        serverInfo: {
+          name: "nexusdock",
+          title: "NexusDock",
+          version: "0.1.0-workers",
+          icons: serverInfoIcons(ctx.publicUrl),
+          websiteUrl: ctx.publicUrl || undefined,
+        },
         instructions: "NexusDock routes tools to connected AgentDock nodes. Call agentdock_context first, then pass node_id to node tools such as workspace_context.",
       });
     case "ping":
@@ -337,7 +344,13 @@ async function dispatchManual(
       return ok(id, {
         protocolVersion: MCP_PROTOCOL_VERSION,
         capabilities: { tools: { listChanged: false }, resources: { subscribe: false, listChanged: false } },
-        serverInfo: { name: "nexusdock-manual-llm", version: "0.1.0-workers" },
+        serverInfo: {
+          name: "nexusdock-manual-llm",
+          title: "NexusDock Manual LLM",
+          version: "0.1.0-workers",
+          icons: serverInfoIcons(ctx.publicUrl),
+          websiteUrl: ctx.publicUrl || undefined,
+        },
         instructions: MANUAL_MCP_INSTRUCTIONS,
       });
     case "ping":

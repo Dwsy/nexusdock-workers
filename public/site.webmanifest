@@ -1,0 +1,10 @@
+{
+  "name": "NexusDock",
+  "short_name": "NexusDock",
+  "description": "NexusDock Workers management console",
+  "icons": [
+    { "src": "/icons/nexusdock-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icons/nexusdock-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/icons/nexusdock.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}

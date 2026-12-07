@@ -20,6 +20,7 @@ import { handleEvolutionRoute } from "./evolution";
 import { handleRecallRoute } from "./recall-http";
 import { handleRuntimeRoute } from "./runtime";
 import { handleToolsRoute, TOOLS_PATH } from "./tools";
+import { ICON_ASSET_PATHS } from "../lib/icons";
 
 export async function handleRequest(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
@@ -368,12 +369,15 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
       // Only fingerprinted assets use immutable caching.
       const bundledAsset = path.startsWith("/ui/assets/");
       const uiFile = path.startsWith("/ui/") && path.includes(".");
-      if (bundledAsset || uiFile || path === "/favicon.ico") {
+      // 图标：客户端（MCP `serverInfo.icons`、favicon 抓取）会直接请求这些路径。
+      const iconAsset = ICON_ASSET_PATHS.includes(path);
+      if (bundledAsset || uiFile || iconAsset) {
         const asset = await env.ASSETS.fetch(new Request(request.url, { headers: request.headers }));
         if (asset.status !== 404) {
           const h = new Headers(asset.headers);
           if (bundledAsset) h.set("Cache-Control", "public, max-age=31536000, immutable");
           else if (uiFile) h.set("Cache-Control", "no-cache");
+          else if (iconAsset) h.set("Cache-Control", "public, max-age=86400");
           return withHeaders(new Response(asset.body, { status: asset.status, headers: h }), requestId);
         }
       }

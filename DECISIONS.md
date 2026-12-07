@@ -272,6 +272,33 @@
 
 ---
 
+## D24 · MCP 服务器图标：规范通道 `serverInfo.icons` + favicon 抓取通道（2026-12-07）
+
+- **背景**：用户问「本 MCP 没有图标是为什么，原版 nexus 是有的」。查证结论：**原版 Go 版 `uvwt/nexusdock` 同样没有声明过 MCP 图标**——clone 下来全仓 grep `icons` / `logo_uri` 零命中，它只是把 `favicon.png` 与 `nexusdock-icon.png` 放进 `web/public/assets/`，靠网页 `<link rel=icon>` 让「抓 favicon」的客户端显示。Workers 版此前只有 `public/index.html` 里一段**内联 data URI**，而 `/favicon.ico` 实际 404（`public/` 里根本没这个文件），所以两条通道都断了。
+- **取证**：
+  1. MCP 规范的 `icons` 字段（SEP-973，落在 `2025-11-25` 版 schema）挂在 `Implementation`（即 `initialize` 的 `serverInfo`）以及 tools / resources / prompts 上。`schema.ts` 里 `Implementation extends BaseMetadata, Icons`，`Icon` 为 `{ src, mimeType?, sizes?, theme? }`，`src` 允许 HTTPS URL 或 data URI。
+  2. 客户端支持是**参差不齐**的，这是选型时最关键的事实：
+     - VS Code 自 v1.107 起渲染 server / tool / resource 图标；
+     - Claude Code 的对应 issue（anthropics/claude-code#95558）**仍是 Open**，Claude Desktop / claude.ai 目前对第三方服务器一律显示字母占位图；
+     - MCP Inspector 等守规范的客户端会读 `serverInfo.icons`。
+  3. Alma 自己抓图标的路径（`lib/server.mjs` 的 `lVi` / `L8l` / `$8l`）：先抓页面 HTML → 解析 `<link rel=icon>` → 解析 web manifest 的 `icons` → 退到 `{origin}/favicon.ico` → 最后才用 Google 的 favicon 服务兜底。**这条路完全不看 `serverInfo.icons`**。
+  4. OAuth 侧：RFC 8414 的 Authorization Server Metadata 定义了 `logo_uri`；RFC 9728 的 Protected Resource Metadata **没有**定义 `logo_uri`，但客户端普遍会读（非标准扩展，无害）。
+- **选择**：
+  1. **两条通道并铺**。只做 `serverInfo.icons` 的话，Alma 这类抓 favicon 的客户端仍然看不到；只做 favicon 的话，VS Code / Inspector 这类读规范的客户端看不到。
+  2. `initialize` 的 `serverInfo` 补 `icons`（SVG + 192 PNG + 512 PNG，绝对 https 地址）、`title`、`websiteUrl`。`/mcp` 与 `/mcp/manual` 两个入口都补。
+  3. `src` 用**绝对地址**而非 data URI：data URI 在部分客户端里会被丢弃，且每次 `initialize` 都要重复传输。
+  4. 站点侧补齐真实文件：`/favicon.ico`、`/favicon.svg`、`/apple-touch-icon.png`、`/icons/nexusdock{,-192,-512}.{svg,png}` 与 `/site.webmanifest`；HTML 的 `<link rel=icon>` 从内联 data URI 改成指向真实文件。
+  5. OAuth 元数据（AS metadata 与 PRM）都加 `logo_uri`，指向同一个 SVG。
+  6. **SVG 是唯一真源**，PNG/ICO 由 `scripts/build-icons.sh`（ImageMagick）从 SVG 生成，产物落在 `web/public/`，由 `npm run web:build` 复制进 `public/`。
+- **代价**：
+  - `public/` 多了 7 个图标文件（约 175 KB，其中 512 PNG 占 118 KB）。真要压缩可换 8-bit 调色板 PNG，收益有限，先不动。
+  - `src/routes/index.ts` 的静态资源分支新增一条 `ICON_ASSET_PATHS` 白名单——这些路径必须精确匹配才放行，不能用前缀通配，否则会把 `public/` 下未来新增的任意文件暴露出去。
+  - `serverInfo.icons` 是 `2025-11-25` 的字段，而本仓库的 `MCP_PROTOCOL_VERSION` 仍是 `2025-06-18`。**没有升协议版本**：升版本会连带改变 tools/resources 的输出契约（`2025-11-25` 对 `outputSchema`、`structuredContent` 有新要求），风险远大于收益；`icons` 是纯附加字段，旧客户端会忽略、新客户端会读，两边都不破。协议版本升级留作独立议题。
+  - Claude Code / Claude Desktop 仍会显示字母占位图——这是 Anthropic 侧的取舍，不是本服务能补的。
+- **验证**：`test/icons.test.ts`（5 例）——`serverInfo.icons` 为绝对 https URL 且每个 URL 真能取到 `image/*`；7 个静态图标路径均 200；HTML 不再含内联 data URI；OAuth 两个元数据端点的 `logo_uri` 正确。全量 27 文件 / 151 用例通过，`verify:phases` 13/13，`wrangler deploy --dry-run` 通过。
+
+---
+
 ## 决策原则总结
 
 1. **取证优先**：限额、字节数、平台限制都联网/实测拿硬数字，不凭记忆（D9/D6/D12）。

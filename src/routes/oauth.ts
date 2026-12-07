@@ -13,6 +13,7 @@ import {
   type AuthorizationParams,
 } from "../lib/oauth";
 import { cookieValue, requireSession, type AuthedRequest } from "./auth";
+import { ICON_PATH } from "../lib/icons";
 
 /**
  * OAuth 2.0 authorization server for MCP clients.
@@ -156,6 +157,8 @@ export async function handleOAuthRoute(
       scopes_supported: ["mcp"],
       // RFC 8707 resource indicators: the token endpoint validates `resource`.
       resource_indicators_supported: true,
+      // Some clients read the server logo from the AS metadata (RFC 8414 §2).
+      logo_uri: origin + ICON_PATH,
     });
   }
   if (path === "/.well-known/oauth-protected-resource/mcp" && method === "GET") {
@@ -163,6 +166,7 @@ export async function handleOAuthRoute(
       resource: url.origin + "/mcp",
       authorization_servers: [url.origin],
       bearer_methods_supported: ["header"],
+      logo_uri: url.origin + ICON_PATH,
     });
   }
   if ((path === "/.well-known/oauth-protected-resource/mcp/manual" || /^\/\.well-known\/oauth-protected-resource\/mcp\/manual\/nodes\/[^/]+$/.test(path)) && method === "GET") {
@@ -170,6 +174,7 @@ export async function handleOAuthRoute(
       resource: url.origin + path.replace("/.well-known/oauth-protected-resource", ""),
       authorization_servers: [url.origin],
       bearer_methods_supported: ["header"],
+      logo_uri: url.origin + ICON_PATH,
     });
   }
 
