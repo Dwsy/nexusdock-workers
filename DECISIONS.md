@@ -235,6 +235,22 @@
 
 ---
 
+## D22 · MCP 工具策略落在 Nexus 云端：白名单 + Profile，与 AgentDock 节点侧工具档案并存（2026-12-07）
+
+- **背景**：`agentdock` 在节点侧已有工具档案（`internal/app/runtime_tool_profiles.go`）：`tool-profiles.json` 存 `active_profile` / `selected` / `profiles`，控制该节点自己的 MCP 端点暴露哪些工具，控制台对应面板是 `desktop/web-dashboard/src/components/ToolProfiles.tsx`（「MCP 工具」，逐个开关 + Profile 保存/切换）。但 Nexus 是云端聚合层：`/mcp` 暴露的是 7 个 Nexus 自有工具加上所有启用节点发布的工具（`src/routes/mcp.ts` 的 `buildTools`）。节点侧的选择只影响节点自己，Nexus 这层没有闸门——想给某个 MCP 客户端裁剪工具面，只能改节点、改一个节点就换一个节点。
+- **选择**：
+  1. **策略落在 Nexus 云端**（本次实现）。`GET/POST /v1/settings/tools` 读写策略，状态存 ControlDO `app_meta.tool_profiles`；`tools/list` 过滤、`tools/call` 拦截停用工具；控制台新增「系统 → 工具策略」页，Nexus 自有工具与节点工具一起按名称开关。
+  2. **代理到节点侧**（控制台按节点转发到节点的 `/internal/runtime/config/tool-profiles`）。未采用：要求节点在线且运行支持该能力的 agentdock 版本，节点离线时无法操作，跨节点没有统一口径。
+  3. **两层都要**（云端总闸 + 节点级覆盖）。未采用：状态模型要同时表达两种覆盖关系，冲突语义与 UI 复杂度接近翻倍，当前没有节点级细粒度诉求。
+- **与 AgentDock 的关键差异**：AgentDock 的工具注册表是编译期静态的，离开 `default` 时把注册表物化成白名单等价于「除这一个都开」，等价于禁用语义。Nexus 的注册表随节点上下线变化，照搬会让新上线节点的工具在自定义 Profile 下默认不可见。因此沿用同一套语义（`selected` 白名单 + `default` 隐含全开）并显式承担这个后果：离开 `default` 后组合即为白名单，新工具需手动开启，控制台在界面上写明这一点。方向上是安全的（默认不暴露），代价是新增能力时要显式开启。
+- **代价**：
+  - 节点工具按名称聚合，多节点同名工具共用一个开关；节点离线时工具仍在注册表里，但标记为不可达（`available=false`）。
+  - `/mcp/manual` 手动桥接不受策略约束：它只暴露 `llm_wait` / `llm_submit`，存在的目的就是保住模型上下文，纳入策略化管理会破坏手动 LLM 闭环。
+  - 编辑任一工具会解除当前 Profile（与 AgentDock 一致），要固化组合必须显式 `save`；`default` 是保留名。
+  - 策略状态以单个 JSON 键存 `app_meta`，无新表，`SCHEMA_VERSION` 不变；策略随 `authenticateMcpRequest` 批量回传，`/mcp` 热路径不额外增加 DO RPC。
+
+---
+
 ## 决策原则总结
 
 1. **取证优先**：限额、字节数、平台限制都联网/实测拿硬数字，不凭记忆（D9/D6/D12）。

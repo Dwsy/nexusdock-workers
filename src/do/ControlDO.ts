@@ -26,6 +26,12 @@ import { AppError } from "../lib/errors";
 import { equivalentResourceUri, isAllowedMcpResource } from "../lib/oauth";
 import { economyFromEnv, estimateDailyWritesPerNode, type EconomyConfig } from "../lib/economy";
 import { nexusServerMeta } from "../lib/protocol";
+import {
+  defaultToolProfileState,
+  parseToolProfileState,
+  serializeToolProfileState,
+  type ToolProfileState,
+} from "../lib/tool-profiles";
 import type { NodeDO } from "./NodeDO";
 import type { RecallDO } from "./RecallDO";
 
@@ -125,6 +131,7 @@ export class ControlDO extends DurableObject<Env> {
   private cachedMasterSecret: { source: string; bytes: Uint8Array } | null = null;
   private cachedMcpToken: string | null = null;
   private cachedMcpAppsEnabled: boolean | null = null;
+  private cachedToolProfiles: ToolProfileState | null = null;
   private cachedEconomy: { key: string; cfg: EconomyConfig } | null = null;
 
   private getEconomy(): EconomyConfig {
@@ -1105,32 +1112,75 @@ export class ControlDO extends DurableObject<Env> {
     return { mcp_apps_enabled: enabled };
   }
 
+  // =========================================================================
+  // Tool policy — which tools the `/mcp` endpoint exposes
+  // =========================================================================
+
+  /**
+   * Current tool policy. An unreadable or outdated payload falls back to the
+   * default policy (everything exposed) instead of serving a half-parsed
+   * allow-list; the state is only ever written by `saveToolProfileState`.
+   */
+  async toolProfileState(): Promise<ToolProfileState> {
+    this.ensure();
+    if (this.cachedToolProfiles) return this.cachedToolProfiles;
+    const rows = this.sql.exec("SELECT value FROM app_meta WHERE key = 'tool_profiles'").toArray() as { value: string }[];
+    const state = parseToolProfileState(rows[0]?.value) ?? defaultToolProfileState();
+    this.cachedToolProfiles = state;
+    return state;
+  }
+
+  async saveToolProfileState(state: ToolProfileState): Promise<void> {
+    this.ensure();
+    this.sql.exec(
+      "INSERT INTO app_meta(key, value) VALUES('tool_profiles', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+      serializeToolProfileState(state),
+    );
+    this.cachedToolProfiles = state;
+  }
+
   /** Authenticate an MCP HTTP request and load mcp_apps_enabled in one DO RPC. */
   async authenticateMcpRequest(opts: {
     bearerToken?: string;
     sessionToken?: string;
     userAgent?: string;
-  }): Promise<{ authorized: boolean; session?: { userId: string; username: string }; appsEnabled: boolean }> {
+  }): Promise<{
+    authorized: boolean;
+    session?: { userId: string; username: string };
+    appsEnabled: boolean;
+    toolProfiles: ToolProfileState;
+  }> {
     this.ensure();
     const appsEnabled = await this.mcpAppsEnabled();
+    const toolProfiles = await this.toolProfileState();
     if (opts.bearerToken !== undefined) {
-      if (!opts.bearerToken) return { authorized: false, appsEnabled };
+      if (!opts.bearerToken) return { authorized: false, appsEnabled, toolProfiles };
       if (await this.verifyMcpToken(opts.bearerToken)) {
-        return { authorized: true, appsEnabled };
+        return { authorized: true, appsEnabled, toolProfiles };
       }
       const oauth = await this.authenticateAccess(opts.bearerToken, opts.userAgent ?? "");
       if (oauth) {
-        return { authorized: true, session: { userId: oauth.userId, username: "oauth-user" }, appsEnabled };
+        return {
+          authorized: true,
+          session: { userId: oauth.userId, username: "oauth-user" },
+          appsEnabled,
+          toolProfiles,
+        };
       }
-      return { authorized: false, appsEnabled };
+      return { authorized: false, appsEnabled, toolProfiles };
     }
     if (opts.sessionToken) {
       const s = await this.getSession(opts.sessionToken);
       if (s) {
-        return { authorized: true, session: { userId: s.userId, username: s.username }, appsEnabled };
+        return {
+          authorized: true,
+          session: { userId: s.userId, username: s.username },
+          appsEnabled,
+          toolProfiles,
+        };
       }
     }
-    return { authorized: false, appsEnabled };
+    return { authorized: false, appsEnabled, toolProfiles };
   }
 
   // =========================================================================

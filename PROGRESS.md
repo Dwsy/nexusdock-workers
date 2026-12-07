@@ -390,3 +390,20 @@ workerd 日志里的 "uncaught exception ... NXErr:..." 是 DO 抛错被路由�
 
 
 
+
+## MCP 工具策略（2026-12-07）
+
+- **做了什么（D22）**：Nexus 云端新增 `/v1/settings/tools`——GET 读回当前策略与工具注册表，POST 接收 `toggle` / `save` / `activate` 三个动作。控制台新增「系统 → 工具策略」页：Nexus 自有工具与节点工具一起按名称开关，可把当前组合存成 Profile 并随时切回。
+- **执行位置**：策略状态存 ControlDO 的 `app_meta.tool_profiles`（单个 JSON 键，无新表，`SCHEMA_VERSION` 不变）；`/mcp` 的 `tools/list` 过滤停用工具，`tools/call` 拦截停用工具（缓存过工具列表的客户端也调不通）；`/mcp/manual` 手动桥接不受约束。策略随 `authenticateMcpRequest` 批量回传，`/mcp` 热路径不额外增加 DO RPC。
+- **新增文件**：`src/lib/tool-profiles.ts`（纯逻辑，无 I/O）、`src/routes/tools.ts`（管理端路由）、`web/src/pages/ToolsPage.tsx`（控制台页）、`test/tool-profiles.test.ts`（17 项）。
+- **验证**：`npm run typecheck` 与 `npm run web:typecheck` 通过；全量 **25 文件 / 142 用例**连续两轮全绿；本地 wrangler dev 实测——关闭 `recall_write` 后 `/mcp` 的 `tools/list` 只剩 6 个工具，`tools/call recall_write` 返回 `Tool "recall_write" is disabled by the Nexus tool policy.`；浏览器实测开关、保存 Profile、切换 Profile、刷新后状态保持。
+- **已知取舍**：离开 `default` 后组合即白名单，新上线节点的工具默认不暴露，需手动开启（控制台已写明）；编辑工具会解除当前 Profile，需显式保存。
+
+## 请求头全量透传（2026-12-07）
+
+- **做了什么（D23）**：`runtime.request` 与 `tool.call` 转发给节点时，不再按白名单筛请求头——客户端发来的头整份照传（键一律小写、空值丢弃），只保留凭证黑名单 `authorization` / `cookie` / `proxy-authorization` / `x-csrf-token`。节点侧 `agentdock` 的记录上限同步从 16 条 / 256 字节抬到 48 条 / 1024 字节，否则放开了节点也只记 16 条。
+- **改动文件**：`src/lib/forward-headers.ts`（删白名单、`buildForwardHeaders` 去掉 `hasBody` 参数）、`src/routes/runtime.ts`、`src/routes/mcp-http.ts`（调用点）、`agentdock/internal/observability/context.go`（上限）。
+- **同时作废的旧规则**：D18 的「有 body 时把 `content-type` 钉成 `application/json`」不再执行。`headers` 的语义是「客户端请求头快照」，载荷类型由信封结构决定（body 是已解析的 JSON 值），节点侧不按 content-type 解析。相应地 `test/rpc.test.ts`、`test/parity-routes.test.ts` 两条契约用例改成断言「照实转发、不发明」。
+- **新增测试**：`test/forward-headers.test.ts`（4 项：整份放行、凭证拦截且大小写不敏感、键小写与空值丢弃、`content-type` 照实转发）；`test/rpc.test.ts` 端到端补 `origin` / `referer` / `cf-*` / `sec-fetch-site` 断言；`agentdock/internal/observability/context_test.go` 新增「真实浏览器头集合不被截断」用例（样本 25 条，旧上限 16 会先失败）。
+- **验证**：`npm run typecheck` 通过；全量 **26 文件 / 146 用例**全绿；`agentdock` 侧 `go test ./internal/observability/ ./internal/runtimeapi/ ./internal/nexusbridge/` 全绿（154 + 185），`gofmt` 与 `go vet` 无告警。
+- **已知取舍**：节点 trace 里的 `content-type` 是客户端声明值，可能与信封中的 JSON body 不一致（看 body 判断载荷类型）；`host` / `content-length` 原样进记录，读的人容易误读成「节点收到了这个 host」；`x-forwarded-for` 可被客户端伪造，溯源时不能当真实来源 IP。

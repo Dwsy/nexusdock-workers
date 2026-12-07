@@ -15,6 +15,7 @@ import { RecallPage } from "./pages/RecallPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { SkillsPage } from "./pages/SkillsPage";
 import { TasksPage } from "./pages/TasksPage";
+import { ToolsPage } from "./pages/ToolsPage";
 import { WorkflowPage } from "./pages/WorkflowPage";
 
 const VALID_ROUTES = new Set<RouteKey>([
@@ -27,6 +28,7 @@ const VALID_ROUTES = new Set<RouteKey>([
   "mcp",
   "diagnostics",
   "evolution",
+  "tools",
   "settings",
 ]);
 
@@ -214,6 +216,7 @@ export function App() {
       {activeRoute === "mcp" && <McpPage node={selectedNode} />}
       {activeRoute === "diagnostics" && <DiagnosticsPage node={selectedNode} />}
       {activeRoute === "evolution" && <EvolutionPage />}
+      {activeRoute === "tools" && <ToolsPage />}
       {activeRoute === "settings" && (
         <SettingsPage
           session={session}

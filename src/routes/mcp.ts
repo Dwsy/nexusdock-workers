@@ -10,10 +10,12 @@ import {
   toolErrorResult,
   type JsonRpcRequest,
   type JsonRpcResponse,
+  type McpRequestMeta,
   type ToolDefinition,
   type ToolContext,
   type ToolResult,
 } from "../lib/mcp";
+import { isToolEnabled, type ToolProfileState } from "../lib/tool-profiles";
 import {
   MCP_APP_MIMETYPE,
   TOOL,
@@ -65,7 +67,7 @@ export async function handleMcpRpc(
   requestId: string,
   session?: { userId: string; username: string },
   publicUrl = "",
-  reqMeta?: { appsEnabled?: boolean; traceparent?: string; tracestate?: string; forwardHeaders?: Record<string, string> },
+  reqMeta?: McpRequestMeta,
 ): Promise<JsonRpcResponse | null> {
   return dispatchRpcEnvelope(body, env, control, requestId, session, publicUrl, reqMeta, (method, params, id, ctx) =>
     dispatch(method, params, id, ctx),
@@ -83,7 +85,7 @@ export async function handleManualMcpRpc(
   requestId: string,
   session?: { userId: string; username: string },
   publicUrl = "",
-  reqMeta?: { appsEnabled?: boolean; traceparent?: string; tracestate?: string; forwardHeaders?: Record<string, string> },
+  reqMeta?: McpRequestMeta,
   pinnedNodeId?: string,
 ): Promise<JsonRpcResponse | null> {
   return dispatchRpcEnvelope(body, env, control, requestId, session, publicUrl, reqMeta, (method, params, id, ctx) =>
@@ -98,7 +100,7 @@ async function dispatchRpcEnvelope(
   requestId: string,
   session: { userId: string; username: string } | undefined,
   publicUrl: string,
-  reqMeta: { appsEnabled?: boolean; traceparent?: string; tracestate?: string; forwardHeaders?: Record<string, string> } | undefined,
+  reqMeta: McpRequestMeta | undefined,
   handler: (method: string, params: Record<string, unknown>, id: string | number | null, ctx: ToolContext) => Promise<JsonRpcResponse>,
 ): Promise<JsonRpcResponse | null> {
   if (!body || typeof body !== "object") return fail(null, RPC_ERRORS.INVALID_REQUEST, "invalid request");
@@ -119,6 +121,7 @@ async function dispatchRpcEnvelope(
     control,
     publicUrl,
     appsEnabled: reqMeta?.appsEnabled ?? await appsEnabledFor(control),
+    toolProfiles: reqMeta?.toolProfiles,
     traceparent: reqMeta?.traceparent,
     tracestate: reqMeta?.tracestate,
     forwardHeaders: reqMeta?.forwardHeaders,
@@ -174,14 +177,24 @@ async function dispatch(
 /**
  * One canonical tool definition per Nexus-owned tool, plus every tool an enabled
  * node published. Nexus-owned names always win: a node copy is dropped.
+ *
+ * The tool policy filters the result: a disabled tool is neither advertised in
+ * `tools/list` nor reachable through `tools/call`.
  */
 async function buildTools(ctx: ToolContext): Promise<Record<string, unknown>[]> {
+  const policy = await toolPolicy(ctx);
   const nexus = nexusToolDefinitions(ctx.appsEnabled);
   const nodeTools = await projectNodeTools(ctx.control, ctx.appsEnabled);
   return [
-    ...nexus.map(({ handler, ...definition }) => definition),
-    ...nodeTools,
+    ...nexus.filter((definition) => isToolEnabled(policy, definition.name)).map(({ handler, ...definition }) => definition),
+    ...nodeTools.filter((tool) => isToolEnabled(policy, String(tool.name))),
   ];
+}
+
+/** Read the tool policy, preferring the copy batched into the auth RPC. */
+async function toolPolicy(ctx: ToolContext): Promise<ToolProfileState> {
+  if (ctx.toolProfiles) return ctx.toolProfiles;
+  return ctx.control.toolProfileState();
 }
 
 function nexusToolDefinitions(appsEnabled: boolean): ToolDefinition[] {
@@ -287,6 +300,13 @@ async function callTool(
   const name = params.name as string;
   const args = (params.arguments ?? {}) as Record<string, unknown>;
   if (!name) return fail(id, RPC_ERRORS.INVALID_PARAMS, "tool name required");
+
+  // The policy gates the call as well as the listing: a client that cached the
+  // tool list before the tool was disabled must not be able to reach it.
+  const policy = await toolPolicy(ctx);
+  if (!isToolEnabled(policy, name)) {
+    return ok(id, toolErrorResult(`Tool "${name}" is disabled by the Nexus tool policy.`));
+  }
 
   const tool = nexusToolDefinitions(ctx.appsEnabled).find((t) => t.name === name);
   if (tool?.handler) {

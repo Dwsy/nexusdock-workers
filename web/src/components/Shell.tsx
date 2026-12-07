@@ -32,6 +32,7 @@ export type RouteKey =
   | "mcp"
   | "diagnostics"
   | "evolution"
+  | "tools"
   | "settings";
 
 interface NavItem {
@@ -62,6 +63,7 @@ const NAV_GROUPS: Array<{ groupKey: MessageKey; items: NavItem[] }> = [
   {
     groupKey: "nav.group.system",
     items: [
+      { key: "tools", labelKey: "nav.tools", icon: Plug },
       { key: "evolution", labelKey: "nav.evolution", icon: Sparkles },
       { key: "settings", labelKey: "nav.settings", icon: Settings },
     ],

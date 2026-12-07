@@ -320,6 +320,33 @@ export const zhCN = {
   "settings.nodes.lastHeartbeat": "最近心跳",
   "settings.nodes.platform": "平台",
   "settings.nodes.version": "版本",
+
+  // MCP tool policy
+  "nav.tools": "工具策略",
+  "tools.title": "MCP 工具策略",
+  "tools.intro": "控制 /mcp 端点向 MCP 客户端暴露哪些工具。停用的工具既不出现在 tools/list，也会被 tools/call 拒绝；节点工具按名称统一开关，节点离线时配置保留。",
+  "tools.loading": "正在加载工具策略…",
+  "tools.currentProfile": "当前 Profile：",
+  "tools.currentProfileDefault": "当前 Profile：default（全部工具）",
+  "tools.currentProfileUnsaved": "当前组合已生效，尚未保存为 Profile",
+  "tools.unsavedOption": "当前组合（未保存）",
+  "tools.enabledCount": "已启用 {enabled} / {total} 项",
+  "tools.switchProfile": "切换 Profile",
+  "tools.activate": "切换",
+  "tools.saveProfile": "将当前组合保存为 Profile",
+  "tools.profileNamePlaceholder": "输入 Profile 名称",
+  "tools.reservedName": "default 为保留名称，请换一个。",
+  "tools.allowListHint": "开关立即生效。离开 default 后组合变为白名单：未列入的工具（包括新上线节点的工具）默认不暴露。/mcp/manual 手动桥接不受此策略影响。",
+  "tools.filter": "筛选工具",
+  "tools.searchPlaceholder": "搜索工具名称、标题或节点",
+  "tools.empty": "没有匹配的工具",
+  "tools.listLabel": "MCP 工具列表",
+  "tools.sourceNexus": "Nexus",
+  "tools.sourceNode": "节点",
+  "tools.unavailable": "提供该工具的节点当前离线",
+  "tools.replaceConfirm": "已存在 Profile「{name}」。要用当前工具选择覆盖它吗？",
+  "tools.saved": "Profile「{name}」已保存。",
+  "tools.activated": "已切换到 Profile「{name}」。",
 } as const;
 
 export type MessageKey = keyof typeof zhCN;

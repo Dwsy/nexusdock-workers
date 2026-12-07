@@ -292,3 +292,22 @@ export interface EvolutionRecord {
   created_at: string;
   updated_at: string;
 }
+
+export interface ToolPolicyTool {
+  name: string;
+  title?: string;
+  /** "nexus" for Nexus-owned tools, "node" for tools published by a node. */
+  source: "nexus" | "node";
+  /** Names of the nodes publishing this tool. */
+  nodes: string[];
+  /** Whether the tool is currently published by Nexus or an enabled node. */
+  available: boolean;
+  /** Whether the current policy exposes it to MCP clients. */
+  enabled: boolean;
+}
+
+export interface ToolPolicyView {
+  active_profile: string;
+  profiles: string[];
+  tools: ToolPolicyTool[];
+}

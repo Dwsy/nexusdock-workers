@@ -19,6 +19,7 @@ import { handleAiRoute } from "./ai";
 import { handleEvolutionRoute } from "./evolution";
 import { handleRecallRoute } from "./recall-http";
 import { handleRuntimeRoute } from "./runtime";
+import { handleToolsRoute, TOOLS_PATH } from "./tools";
 
 export async function handleRequest(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
@@ -198,6 +199,12 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
       await requireCsrf(request, control, ar);
       const body = await readJson(request);
       return withHeaders(json(await control.updateMcpSettings(!!body.mcp_apps_enabled)), requestId);
+    }
+
+    // Admin: MCP tool policy — which tools the /mcp endpoint exposes.
+    if (path === TOOLS_PATH) {
+      const handled = await handleToolsRoute(request, control, path);
+      if (handled) return withHeaders(handled, requestId);
     }
 
     if (path === "/v1/settings/mcp/oauth-grants" && method === "GET") {

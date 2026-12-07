@@ -1,5 +1,7 @@
 /** Minimal MCP (Model Context Protocol) JSON-RPC types — Streamable HTTP. */
 
+import type { ToolProfileState } from "./tool-profiles";
+
 export const MCP_PROTOCOL_VERSION = "2025-06-18";
 
 export interface JsonRpcRequest {
@@ -39,7 +41,21 @@ export interface ToolContext {
   publicUrl: string;
   /** Whether the MCP Apps toggle is on; controls `_meta.ui` and resources. */
   appsEnabled: boolean;
+  /**
+   * Tool policy for this request. Batched into the auth RPC so the hot path
+   * does not need a second round trip; absent means "read it from the DO".
+   */
+  toolProfiles?: ToolProfileState;
   /** Per-request W3C trace context & allow-listed upstream headers. */
+  traceparent?: string;
+  tracestate?: string;
+  forwardHeaders?: Record<string, string>;
+}
+
+/** Per-request metadata carried from the HTTP layer into the MCP dispatcher. */
+export interface McpRequestMeta {
+  appsEnabled?: boolean;
+  toolProfiles?: ToolProfileState;
   traceparent?: string;
   tracestate?: string;
   forwardHeaders?: Record<string, string>;

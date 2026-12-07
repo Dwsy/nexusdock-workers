@@ -34,7 +34,7 @@ export async function handleMcpHttp(
     throw new AppError("METHOD_NOT_ALLOWED", "method not allowed", 405);
   }
 
-  // ---- authenticate + fetch mcp_apps_enabled in one DO RPC ----
+  // ---- authenticate + fetch mcp_apps_enabled + tool policy in one DO RPC ----
   const authHeader = request.headers.get("Authorization") ?? "";
   const hasBearer = authHeader.startsWith("Bearer ");
   const bearerToken = hasBearer ? authHeader.slice(7).trim() : undefined;
@@ -72,6 +72,7 @@ export async function handleMcpHttp(
 
   const reqMeta = {
     appsEnabled: auth.appsEnabled,
+    toolProfiles: auth.toolProfiles,
     traceparent: request.headers.get("traceparent") || undefined,
     tracestate: request.headers.get("tracestate") || undefined,
     forwardHeaders: buildForwardHeaders(request.headers, { hasBody: false }),
