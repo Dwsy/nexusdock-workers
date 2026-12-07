@@ -43,7 +43,7 @@ export async function proxyToNode(
   const traceparent = request.headers.get("traceparent") ?? undefined;
   const tracestate = request.headers.get("tracestate") ?? undefined;
   const body = opts.body ?? null;
-  const headers = buildForwardHeaders(request.headers, { hasBody: body !== null });
+  const headers = buildForwardHeaders(request.headers);
 
   let result: unknown;
   try {

@@ -75,7 +75,7 @@ export async function handleMcpHttp(
     toolProfiles: auth.toolProfiles,
     traceparent: request.headers.get("traceparent") || undefined,
     tracestate: request.headers.get("tracestate") || undefined,
-    forwardHeaders: buildForwardHeaders(request.headers, { hasBody: false }),
+    forwardHeaders: buildForwardHeaders(request.headers),
   };
 
   const rpcId = requestId || newID("req");

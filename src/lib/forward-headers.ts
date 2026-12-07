@@ -5,25 +5,21 @@
  * `{method, path, query, body}` only. Nodes that do not know the `headers`
  * field ignore it, so the addition stays backward compatible.
  *
- * Forwarding is allow-list first, never "copy everything": the original request
- * carries the admin session cookie, the MCP/device token and the CSRF token, and
- * none of those may reach a node.
+ * Since D23 (2026-12-07) the whole client header set is forwarded verbatim.
+ * The field describes "the headers the original client sent" — it is
+ * attribution metadata on the node, not the header set of a locally re-issued
+ * HTTP request — so the client's own values are the correct ones to forward,
+ * including `host` and `content-length`.
+ *
+ * Credentials are the single exception: the original request carries the
+ * admin session cookie, the MCP/device token and the CSRF token. Handing
+ * those to a node would let it call Nexus back as the user, so they are
+ * dropped before anything else is looked at.
  */
 
-/** Headers the node needs to reproduce the request faithfully. */
-const ALLOWED_HEADERS: ReadonlySet<string> = new Set([
-  "content-type",
-  "accept",
-  "accept-language",
-  "user-agent",
-  "traceparent",
-  "tracestate",
-  "x-request-id",
-]);
-
 /**
- * Credentials that must never leave Nexus. Checked before the `x-` prefix rule
- * so a custom header cannot smuggle a session token out.
+ * Credentials that must never leave Nexus. Checked before anything else, so
+ * a custom `x-` header cannot smuggle a session token out.
  */
 const BLOCKED_HEADERS: ReadonlySet<string> = new Set([
   "authorization",
@@ -32,23 +28,18 @@ const BLOCKED_HEADERS: ReadonlySet<string> = new Set([
   "x-csrf-token",
 ]);
 
-/** True when the header may be forwarded: allow-listed or custom `x-*`, never blocked. */
+/** True when the header may be forwarded: anything that is not a credential. */
 export function isForwardableHeader(name: string): boolean {
-  const header = name.toLowerCase();
-  if (BLOCKED_HEADERS.has(header)) return false;
-  return ALLOWED_HEADERS.has(header) || header.startsWith("x-");
+  return !BLOCKED_HEADERS.has(name.toLowerCase());
 }
 
 /**
  * Build the `headers` payload for `runtime.request`.
- * Empty values are omitted.
  *
- * When a body is present it always travels as a JSON value inside the WS
- * envelope (`request.json()` is parsed before the RPC), so `content-type` is
- * pinned to `application/json`. Replaying the original header would lie to the
- * node whenever a client posted, say, `text/plain` with a JSON payload.
+ * Keys are lowercased and empty values are omitted. Everything the client
+ * sent survives, except the credential headers above.
  */
-export function buildForwardHeaders(source: Headers, options: { hasBody: boolean }): Record<string, string> {
+export function buildForwardHeaders(source: Headers): Record<string, string> {
   const forwarded: Record<string, string> = {};
   source.forEach((value, name) => {
     if (!isForwardableHeader(name)) return;
@@ -56,8 +47,5 @@ export function buildForwardHeaders(source: Headers, options: { hasBody: boolean
     if (trimmed === "") return;
     forwarded[name.toLowerCase()] = trimmed;
   });
-  if (options.hasBody) {
-    forwarded["content-type"] = "application/json";
-  }
   return forwarded;
 }

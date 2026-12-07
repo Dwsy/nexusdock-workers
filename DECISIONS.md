@@ -251,6 +251,27 @@
 
 ---
 
+## D23 · runtime.request 请求头全量透传：只拦凭证，不再有白名单（2026-12-07）
+
+- **背景**：D18 立的是白名单（7 个固定头 + 自定义 `x-*`），实测一次浏览器请求 18 个头进、8 个头出，`origin` / `referer` / `cf-*` / `sec-*` / `host` / `content-length` 全被筛掉。维护者复核后要求「全部放行」。
+- **取证**：
+  1. 放行侧只有一处组装点：`src/lib/forward-headers.ts` 的 `buildForwardHeaders`，调用方是 `src/routes/runtime.ts`（`proxyToNode`）与 `src/routes/mcp-http.ts`（MCP 入口的 `reqMeta.forwardHeaders`）。改一处即覆盖 `runtime.request` 与 `tool.call` 两条链路。
+  2. 接收侧只用于观测：`agentdock/internal/runtimeapi/dispatch.go:220` 把 `request.Headers` 挂进 `observability.WithUpstreamHeaders`；`internal/nexusbridge/client.go:433` 的 tool.call 同理。全仓 grep 不到任何按 `Headers["content-type"]` 分支或据此解析 body 的代码——D18 「复用原始头会制造解析歧义」的前提已不成立。
+  3. 节点侧还有第二道闸门：`agentdock/internal/observability/context.go` 的 `NormalizeUpstreamHeaders` 限 16 条、单值 256 字节（按字典序保留前 N 条）。只放 Nexus 侧不抬这个上限，等于「放开了但节点只记 16 条」。
+- **选择**：
+  1. 删掉 `ALLOWED_HEADERS` 白名单，客户端请求头整份转发（键一律小写、空值丢弃），只保留凭证黑名单 `authorization` / `cookie` / `proxy-authorization` / `x-csrf-token`。
+  2. **凭证黑名单不放开**：节点拿到 Nexus 的会话 cookie 或 Bearer，就能反过来以用户身份调 Nexus 的 API，等于开一条提权通道。这与「头放不放行」是两件事——前者是可见性，后者是凭证出不出 Nexus。
+  3. **不再改写 `content-type`**（D18 的「有 body 时钉成 application/json」作废，`buildForwardHeaders` 的 `hasBody` 参数随之删除）。`headers` 字段在协议里的语义是「最初发起请求的客户端提供的来源信息」（`agentdock/internal/runtimeapi/runtime.go`），载荷类型由信封结构本身决定（body 是已解析的 JSON 值）。照实转发才保得住「快照」语义：客户端声明 `text/plain` 就记 `text/plain`。
+  4. 节点侧上限从 16 条 / 256 字节抬到 48 条 / 1024 字节（`agentdock/internal/observability/context.go`）。48 条容得下一次真实 Chrome 请求（常规 15~30 条），单值 1024 字节容得下 UA 与 referer。
+- **代价**：
+  - 节点 trace 里 `content-type` 现在是客户端声明值，可能与信封里的 JSON body 不一致；要判断载荷类型看 body 本身，不要看这个头。
+  - `host` / `content-length` 现在原样进节点记录：它们描述的是原始客户端的请求，不是节点侧重放请求的形态——按新语义这是如实记录，但看记录的人容易误读成「节点收到了这个 host」。
+  - `x-forwarded-for` 等客户端可伪造的头会进节点溯源记录。影响面仅限观测记录，但排查时不能把它当真实来源 IP。
+  - 单帧变长：一次真实浏览器请求的头约 1~3 KB，`MAX_MESSAGE_BYTES` 是 8 MiB，不触及上限。
+  - 凭证黑名单仍靠 `isForwardableHeader` 单点判定——白名单时代没有任何用例守着这条规则，改坏了 CI 不会红，这次补上了单测。
+
+---
+
 ## 决策原则总结
 
 1. **取证优先**：限额、字节数、平台限制都联网/实测拿硬数字，不凭记忆（D9/D6/D12）。

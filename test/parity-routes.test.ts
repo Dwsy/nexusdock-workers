@@ -301,7 +301,9 @@ it("MCP OAuth node callback validates parameters and forwards to the node", asyn
   expect(invoke.arguments.method).toBe("POST");
   expect(invoke.arguments.path).toBe("/internal/runtime/mcp/oauth/callback");
   // The callback route shares the runtime.request assembly, so headers ride along.
-  expect((invoke.arguments.headers as Record<string, string>)["content-type"]).toBe("application/json");
+  // D23: headers is a snapshot of the client's request — nothing is invented for
+  // it, so a client that sent no content-type contributes no content-type.
+  expect(invoke.arguments.headers).not.toHaveProperty("content-type");
   expect(invoke.arguments.headers).not.toHaveProperty("cookie");
   expect(invoke.arguments.body).toEqual({
     state: "state-1", code: "code-1", iss: "https://id.example", error: "", error_description: "",

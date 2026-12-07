@@ -106,7 +106,7 @@ it("HTTP runtime request -> tool.invoke -> tool.result -> HTTP response", async 
   node.client.close();
 });
 
-it("forwards allow-listed request headers and strips credentials", async () => {
+it("forwards the whole client header set and strips credentials", async () => {
   const node = await connectNode();
   const traceparent = "00-11111111111111111111111111111111-2222222222222222-01";
   const httpP = call(`/v1/runtime/nodes/${node.nodeId}/tasks?foo=bar`, {
@@ -123,6 +123,12 @@ it("forwards allow-listed request headers and strips credentials", async () => {
       tracestate: "vendor=abc",
       "X-Request-Id": "req-forward-1",
       "X-Custom-Trace": "custom-1",
+      // D23：白名单之外的客户端头同样照实转发。
+      Origin: "https://example.com",
+      Referer: "https://example.com/page?q=1",
+      "CF-Connecting-IP": "203.0.113.7",
+      "CF-Ray": "8abc-def",
+      "Sec-Fetch-Site": "same-origin",
     },
     body: JSON.stringify({ title: "forwarded" }),
   });
@@ -144,6 +150,12 @@ it("forwards allow-listed request headers and strips credentials", async () => {
   expect(headers.tracestate).toBe("vendor=abc");
   expect(headers["x-request-id"]).toBe("req-forward-1");
   expect(headers["x-custom-trace"]).toBe("custom-1");
+  // 白名单之外的客户端头也照实转发（D23）。
+  expect(headers.origin).toBe("https://example.com");
+  expect(headers.referer).toBe("https://example.com/page?q=1");
+  expect(headers["cf-connecting-ip"]).toBe("203.0.113.7");
+  expect(headers["cf-ray"]).toBe("8abc-def");
+  expect(headers["sec-fetch-site"]).toBe("same-origin");
   // Credentials never reach the node.
   expect(headers).not.toHaveProperty("authorization");
   expect(headers).not.toHaveProperty("cookie");
@@ -156,17 +168,23 @@ it("forwards allow-listed request headers and strips credentials", async () => {
   node.client.close();
 });
 
-it("declares application/json for a body sent without content-type, and none for GET", async () => {
+it("forwards the client's content-type verbatim and invents none for GET", async () => {
   const node = await connectNode();
 
-  // POST with a JSON body but no content-type header.
-  const postP = call(`/v1/runtime/nodes/${node.nodeId}/tasks`, {
+  // POST with a JSON body but no content-type header: the runtime supplies
+  // text/plain;charset=UTF-8 for a string body, and that is what rides along.
+  // Nexus does not rewrite it to application/json (D23) — the headers field is
+  // a snapshot of what the client sent, and the payload type is already
+  // implicit in the envelope (body is a JSON value).
+  const postReq = new Request(BASE + `/v1/runtime/nodes/${node.nodeId}/tasks`, {
     method: "POST",
     headers: { Cookie: adminCookie },
     body: JSON.stringify({ title: "no-content-type" }),
   });
+  const clientContentType = postReq.headers.get("content-type");
+  const postP = worker.fetch(postReq, env, ctx());
   const post = await node.waitFor(MSG.TOOL_INVOKE);
-  expect((post.arguments.headers as Record<string, string>)["content-type"]).toBe("application/json");
+  expect((post.arguments.headers as Record<string, string>)["content-type"]).toBe(clientContentType);
   expect(post.arguments.body).toEqual({ title: "no-content-type" });
   node.client.send(JSON.stringify({ type: MSG.TOOL_RESULT, request_id: post.request_id, result: { ok: true } }));
   await postP;
