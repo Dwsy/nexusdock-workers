@@ -324,6 +324,9 @@
   - `/mcp/manual` 的可选性规则比标准端点多一条分支（默认节点是否发布该工具），两处规则不完全对称是有意的——手动桥的 `node_id` 本来就是「多 provider 才必填」。
 - **验证**：`test/default-node.test.ts`（18 例）——未登录 GET/POST 401、无 CSRF 403、非法类型 400、未知节点 400 `UNKNOWN_NODE`、写入后 GET 读回、接受内部 id 并归一为 public_id、空串清除、节点删除后自动清除；HTTP 侧 `tools/list` 的 `node_id` 可选性与描述、`initialize` instructions；投影层用桩控制面断言「不带 node_id 的调用落到默认节点」、无默认节点时保留原错误文案、默认节点停用/不提供该工具时的报错文案、`agentdock_context` 的 `default_node` 与 `is_default`。测试用独立 `CONTROL_DO_NAME` 隔离，不污染其他套件。
 
+- **线上验证**（版本 `936ab697`）：`GET /v1/settings/nodes` 返回 3 个节点（`4 pc` 离线 / `2 mac` 在线 / `1 server-115` 停用）；把 `2` 设为默认节点后，`tools/list` 里所有节点工具的 `node_id` 退出 `required`、描述变成「Omit node_id to use the default node 2」；`tools/call` 不带 `node_id` 的 `bash` 在 mac 节点上真实执行（exit 0），而默认节点不提供的 `list_dir` 报「Default node 2 does not provide tool list_dir; pass node_id explicitly (candidates: 4)」；`agentdock_context` 返回 `default_node: "2"` 且 mac 条目带 `is_default: true`。
+- **⚠️ 部署注意（与本功能无关但踩到了）**：`wrangler deploy` 之后，**已经存在实例的 ControlDO 不会立刻换上新代码**——新 Worker 代码生效（路由能命中），但 DO 实例仍跑旧类，新加的 RPC 方法直接报 `The RPC receiver does not implement the method "defaultNodeId"`。实测**静置约 75 秒让实例被驱逐**后，下一次请求重建实例即拿到新代码。排查「新接口 500 / RPC 方法不存在」时先想到这一条，别误判成代码写错。
+
 ---
 
 ## 决策原则总结
