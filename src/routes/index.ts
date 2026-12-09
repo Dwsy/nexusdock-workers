@@ -20,6 +20,7 @@ import { handleEvolutionRoute } from "./evolution";
 import { handleRecallRoute } from "./recall-http";
 import { handleRuntimeRoute } from "./runtime";
 import { handleToolsRoute, TOOLS_PATH } from "./tools";
+import { handleNodeSettingsRoute, NODE_SETTINGS_PATH } from "./node-settings";
 import { ICON_ASSET_PATHS } from "../lib/icons";
 
 export async function handleRequest(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -205,6 +206,12 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
     // Admin: MCP tool policy — which tools the /mcp endpoint exposes.
     if (path === TOOLS_PATH) {
       const handled = await handleToolsRoute(request, control, path);
+      if (handled) return withHeaders(handled, requestId);
+    }
+
+    // Admin: default node — where node tools go when the client omits node_id.
+    if (path === NODE_SETTINGS_PATH) {
+      const handled = await handleNodeSettingsRoute(request, control, path);
       if (handled) return withHeaders(handled, requestId);
     }
 

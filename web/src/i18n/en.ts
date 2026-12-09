@@ -346,6 +346,11 @@ export const en: Messages = {
   "settings.nodes.lastHeartbeat": "Last heartbeat",
   "settings.nodes.platform": "Platform",
   "settings.nodes.version": "Version",
+  "settings.nodes.defaultTitle": "Default node",
+  "settings.nodes.defaultLabel": "Default node for MCP calls",
+  "settings.nodes.defaultHint": "When a default node is set, MCP clients may leave node_id out — node tools are routed to this node.",
+  "settings.nodes.defaultNone": "No default node (node_id required)",
+  "settings.nodes.defaultSaved": "Default node saved.",
 
   // MCP tool policy
   "nav.tools": "Tool policy",

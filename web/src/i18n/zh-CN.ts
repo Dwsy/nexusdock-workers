@@ -344,6 +344,11 @@ export const zhCN = {
   "settings.nodes.lastHeartbeat": "最近心跳",
   "settings.nodes.platform": "平台",
   "settings.nodes.version": "版本",
+  "settings.nodes.defaultTitle": "默认节点",
+  "settings.nodes.defaultLabel": "MCP 调用的默认节点",
+  "settings.nodes.defaultHint": "设置默认节点后，MCP 客户端可以不带 node_id —— 节点工具会自动路由到该节点。",
+  "settings.nodes.defaultNone": "不设默认节点（必须传 node_id）",
+  "settings.nodes.defaultSaved": "默认节点已保存。",
 
   // MCP tool policy
   "nav.tools": "工具策略",

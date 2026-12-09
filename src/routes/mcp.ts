@@ -56,6 +56,8 @@ const DEFAULT_DIFF_MAX_BYTES = 60_000;
 const MANUAL_TOOL_NAMES = new Set(["llm_wait", "llm_submit"]);
 const MANUAL_MCP_INSTRUCTIONS =
   "Manual /v1/responses bridge. Claim turns and load context/history via llm_wait; stream outputs via llm_submit.";
+const MCP_INSTRUCTIONS =
+  "NexusDock routes tools to connected AgentDock nodes. Call agentdock_context first, then pass node_id to node tools such as workspace_context.";
 
 /**
  * Handle a single MCP JSON-RPC request. Returns the JSON-RPC response object.
@@ -123,6 +125,7 @@ async function dispatchRpcEnvelope(
     publicUrl,
     appsEnabled: reqMeta?.appsEnabled ?? await appsEnabledFor(control),
     toolProfiles: reqMeta?.toolProfiles,
+    defaultNodeId: reqMeta?.defaultNodeId,
     traceparent: reqMeta?.traceparent,
     tracestate: reqMeta?.tracestate,
     forwardHeaders: reqMeta?.forwardHeaders,
@@ -147,7 +150,11 @@ async function dispatch(
   ctx: ToolContext,
 ): Promise<JsonRpcResponse> {
   switch (method) {
-    case "initialize":
+    case "initialize": {
+      const defaultId = await defaultNodeId(ctx);
+      const instructions = defaultId
+        ? `${MCP_INSTRUCTIONS} Default node is ${defaultId}; node_id may be omitted.`
+        : MCP_INSTRUCTIONS;
       return ok(id, {
         protocolVersion: MCP_PROTOCOL_VERSION,
         capabilities: { tools: { listChanged: false }, resources: { subscribe: false, listChanged: false } },
@@ -158,8 +165,9 @@ async function dispatch(
           icons: serverInfoIcons(ctx.publicUrl),
           websiteUrl: ctx.publicUrl || undefined,
         },
-        instructions: "NexusDock routes tools to connected AgentDock nodes. Call agentdock_context first, then pass node_id to node tools such as workspace_context.",
+        instructions,
       });
+    }
     case "ping":
       return ok(id, {});
     case "tools/list": {
@@ -191,7 +199,7 @@ async function dispatch(
 async function buildTools(ctx: ToolContext): Promise<Record<string, unknown>[]> {
   const policy = await toolPolicy(ctx);
   const nexus = nexusToolDefinitions(ctx.appsEnabled);
-  const nodeTools = await projectNodeTools(ctx.control, ctx.appsEnabled);
+  const nodeTools = await projectNodeTools(ctx.control, ctx.appsEnabled, await defaultNodeId(ctx));
   return [
     ...nexus.filter((definition) => isToolEnabled(policy, definition.name)).map(({ handler, ...definition }) => definition),
     ...nodeTools.filter((tool) => isToolEnabled(policy, String(tool.name))),
@@ -202,6 +210,19 @@ async function buildTools(ctx: ToolContext): Promise<Record<string, unknown>[]> 
 async function toolPolicy(ctx: ToolContext): Promise<ToolProfileState> {
   if (ctx.toolProfiles) return ctx.toolProfiles;
   return ctx.control.toolProfileState();
+}
+
+/**
+ * Public id of the default node, preferring the copy batched into the auth RPC.
+ * An empty id means "no default node": node tools keep requiring `node_id`.
+ */
+async function defaultNodeId(ctx: ToolContext): Promise<string> {
+  if (ctx.defaultNodeId !== undefined) return ctx.defaultNodeId;
+  try {
+    return String((await ctx.control.defaultNodeId()) ?? "");
+  } catch {
+    return "";
+  }
 }
 
 function nexusToolDefinitions(appsEnabled: boolean): ToolDefinition[] {
@@ -233,8 +254,11 @@ interface NodeToolGroup {
  * `node_id` enum lists every provider, so a client can discover and route them.
  * `workspace_context` is re-published under the canonical Nexus input/output
  * profile (node selection + request-local workdir).
+ *
+ * With a default node configured, `node_id` becomes optional: the client may
+ * leave it out and the call is routed to the default node.
  */
-async function projectNodeTools(control: any, appsEnabled: boolean): Promise<Record<string, unknown>[]> {
+async function projectNodeTools(control: any, appsEnabled: boolean, defaultId: string): Promise<Record<string, unknown>[]> {
   const groups: NodeToolGroup[] = await control.listNodeTools();
   const merged = new Map<string, { def: Record<string, unknown>; nodeIds: string[] }>();
   for (const group of groups) {
@@ -253,9 +277,13 @@ async function projectNodeTools(control: any, appsEnabled: boolean): Promise<Rec
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([name, { def, nodeIds }]) => {
       const canonical = name === TOOL.WORKSPACE_CONTEXT;
-      const inputSchema = canonical
+      const projected = canonical
         ? nodeWorkspaceContextInputSchema(nodeIds)
-        : withNodeId(nodeIds, def.inputSchema);
+        : withNodeId(nodeIds, def.inputSchema, {
+          required: true,
+          description: "AgentDock node that provides this tool.",
+        });
+      const inputSchema = defaultId ? withOptionalNodeId(projected, defaultId) : projected;
       const meta = isPlainObject(def.meta) ? { ...def.meta } : undefined;
       if (meta && !appsEnabled) delete meta.ui;
       return {
@@ -272,7 +300,11 @@ async function projectNodeTools(control: any, appsEnabled: boolean): Promise<Rec
 }
 
 /** Node tools take `node_id` first; provider names become the enum. */
-function withNodeId(nodeIds: string[], schema: unknown, requireNodeId = true): Record<string, unknown> {
+function withNodeId(
+  nodeIds: string[],
+  schema: unknown,
+  option: { required: boolean; description: string },
+): Record<string, unknown> {
   const inputSchema = isPlainObject(schema)
     ? JSON.parse(JSON.stringify(schema)) as Record<string, unknown>
     : { type: "object", properties: {} } as Record<string, unknown>;
@@ -280,17 +312,33 @@ function withNodeId(nodeIds: string[], schema: unknown, requireNodeId = true): R
   properties.node_id = {
     type: "string",
     enum: [...nodeIds],
-    description: requireNodeId
-      ? "AgentDock node that provides this tool."
-      : "Optional AgentDock node id (auto-selected when only one node provides manual LLM).",
+    description: option.description,
   };
   inputSchema.type = inputSchema.type ?? "object";
   inputSchema.properties = properties;
   const required = Array.isArray(inputSchema.required)
     ? (inputSchema.required as unknown[]).filter((r) => r !== "node_id")
     : [];
-  inputSchema.required = requireNodeId ? [...required, "node_id"] : required;
+  inputSchema.required = option.required ? [...required, "node_id"] : required;
   return inputSchema;
+}
+
+/**
+ * Post-process a projected node-tool schema for the default node: `node_id`
+ * leaves `required` and the description points at the default node. The
+ * canonical contract schema is never touched.
+ */
+function withOptionalNodeId(schema: Record<string, unknown>, defaultId: string): Record<string, unknown> {
+  const properties = isPlainObject(schema.properties) ? { ...schema.properties } : {};
+  const nodeId: Record<string, unknown> = isPlainObject(properties.node_id)
+    ? { ...properties.node_id }
+    : { type: "string" };
+  nodeId.description = `AgentDock node that provides this tool. Omit node_id to use the default node ${defaultId}.`;
+  properties.node_id = nodeId;
+  const required = Array.isArray(schema.required)
+    ? (schema.required as unknown[]).filter((r) => r !== "node_id")
+    : [];
+  return { ...schema, properties, required };
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -326,10 +374,49 @@ async function callTool(
 
   // Dynamic node tool: arguments.node_id selects the node; route via NodeDO.
   const nodeId = typeof args.node_id === "string" ? args.node_id.trim() : "";
-  if (!nodeId) return ok(id, toolErrorResult(`Unknown tool "${name}" and no node_id provided.`));
   const cleanArgs = { ...args };
   delete cleanArgs.node_id;
+  if (!nodeId) {
+    const fallback = await resolveDefaultNode(ctx, name);
+    if ("error" in fallback) return ok(id, toolErrorResult(fallback.error));
+    return ok(id, await invokeNodeTool(fallback.nodeId, name, cleanArgs, ctx));
+  }
   return ok(id, await invokeNodeTool(nodeId, name, cleanArgs, ctx));
+}
+
+/**
+ * Route a node tool call that omitted `node_id` to the default node. Without a
+ * default node the call keeps the original "no node_id" error.
+ */
+async function resolveDefaultNode(ctx: ToolContext, toolName: string): Promise<{ nodeId: string } | { error: string }> {
+  const defaultId = await defaultNodeId(ctx);
+  if (!defaultId) return { error: `Unknown tool "${toolName}" and no node_id provided.` };
+  const node: any = await ctx.control.getNode(defaultId);
+  if (!node) return { error: `Default node ${defaultId} is not a known node; pass node_id explicitly.` };
+  if (node.enabled === 0 || node.enabled === false) {
+    return { error: `Default node ${node.public_id} is disabled; pass node_id explicitly.` };
+  }
+  const capabilities: string[] = Array.isArray(node.capabilities) ? node.capabilities : [];
+  if (!capabilities.includes(toolName)) {
+    const candidates = await nodeIdsProviding(ctx.control, toolName);
+    return {
+      error: `Default node ${node.public_id} does not provide tool ${toolName}; pass node_id explicitly`
+        + (candidates.length > 0 ? ` (candidates: ${candidates.join(", ")}).` : "."),
+    };
+  }
+  return { nodeId: String(node.public_id) };
+}
+
+/** Public ids of the enabled nodes publishing a tool. */
+async function nodeIdsProviding(control: any, toolName: string): Promise<string[]> {
+  const groups: NodeToolGroup[] = await control.listNodeTools();
+  const ids = new Set<string>();
+  for (const group of groups) {
+    for (const tool of group.tools) {
+      if (typeof tool?.name === "string" && tool.name === toolName) ids.add(group.publicId);
+    }
+  }
+  return [...ids].sort((a, b) => a.localeCompare(b));
 }
 
 async function dispatchManual(
@@ -356,7 +443,7 @@ async function dispatchManual(
     case "ping":
       return ok(id, {});
     case "tools/list":
-      return ok(id, { tools: await buildManualTools(ctx.control, pinnedNodeId) });
+      return ok(id, { tools: await buildManualTools(ctx.control, pinnedNodeId, await defaultNodeId(ctx)) });
     case "tools/call":
       return callManualTool(id, params, ctx, pinnedNodeId);
     case "resources/list":
@@ -368,7 +455,11 @@ async function dispatchManual(
   }
 }
 
-async function buildManualTools(control: any, pinnedNodeId?: string): Promise<Record<string, unknown>[]> {
+async function buildManualTools(
+  control: any,
+  pinnedNodeId: string | undefined,
+  defaultId: string,
+): Promise<Record<string, unknown>[]> {
   const groups: NodeToolGroup[] = await control.listNodeTools();
   const merged = new Map<string, { def: Record<string, unknown>; nodeIds: string[] }>();
   for (const group of groups) {
@@ -392,9 +483,37 @@ async function buildManualTools(control: any, pinnedNodeId?: string): Promise<Re
       description: typeof def.description === "string" ? def.description : "",
       inputSchema: pinnedNodeId
         ? (isPlainObject(def.inputSchema) ? JSON.parse(JSON.stringify(def.inputSchema)) : { type: "object", properties: {} })
-        : withNodeId(nodeIds, def.inputSchema, nodeIds.length > 1),
+        : withNodeId(nodeIds, def.inputSchema, manualNodeIdOption(groups, name, nodeIds.length, defaultId)),
       annotations: isPlainObject(def.annotations) ? def.annotations : undefined,
     }));
+}
+
+/**
+ * Manual bridge `node_id` policy: required when several nodes publish the
+ * tool, optional when a single node does. A default node that publishes the
+ * tool makes it optional too — the call is routed to that node.
+ */
+function manualNodeIdOption(
+  groups: NodeToolGroup[],
+  toolName: string,
+  providerCount: number,
+  defaultId: string,
+): { required: boolean; description: string } {
+  const defaultPublishes = defaultId !== "" && groups.some((group) =>
+    group.publicId === defaultId && group.tools.some((tool) => tool?.name === toolName));
+  if (defaultPublishes) {
+    return {
+      required: false,
+      description: `Optional AgentDock node id; omit it to use the default node ${defaultId}.`,
+    };
+  }
+  if (providerCount > 1) {
+    return { required: true, description: "AgentDock node that provides this tool." };
+  }
+  return {
+    required: false,
+    description: "Optional AgentDock node id (auto-selected when only one node provides manual LLM).",
+  };
 }
 
 async function callManualTool(
@@ -417,13 +536,35 @@ async function callManualTool(
   }
   let targetNodeId = pinnedNodeId || argNodeId;
   if (!targetNodeId) {
-    const resolved = await resolveManualProviderNode(ctx.control, name);
-    if ("error" in resolved) return ok(id, toolErrorResult(resolved.error));
-    targetNodeId = resolved.nodeId;
+    // The default node wins when it is enabled and publishes the tool.
+    const defaultTarget = await resolveDefaultManualNode(ctx, name);
+    if (defaultTarget) {
+      targetNodeId = defaultTarget;
+    } else {
+      const resolved = await resolveManualProviderNode(ctx.control, name);
+      if ("error" in resolved) return ok(id, toolErrorResult(resolved.error));
+      targetNodeId = resolved.nodeId;
+    }
   }
   const cleanArgs = { ...args };
   delete cleanArgs.node_id;
   return ok(id, await invokeNodeTool(targetNodeId, name, cleanArgs, ctx));
+}
+
+/**
+ * The default node for a manual bridge tool. Only an enabled node that
+ * actually publishes the tool qualifies; otherwise the caller falls back to
+ * the regular provider resolution.
+ */
+async function resolveDefaultManualNode(ctx: ToolContext, toolName: string): Promise<string | null> {
+  const defaultId = await defaultNodeId(ctx);
+  if (!defaultId) return null;
+  const node: any = await ctx.control.getNode(defaultId);
+  if (!node) return null;
+  if (node.enabled === 0 || node.enabled === false) return null;
+  const capabilities: string[] = Array.isArray(node.capabilities) ? node.capabilities : [];
+  if (!capabilities.includes(toolName)) return null;
+  return String(node.public_id);
 }
 
 async function resolveManualProviderNode(control: any, toolName: string): Promise<{ nodeId: string } | { error: string }> {
@@ -551,8 +692,9 @@ async function callNexusTool(name: CanonicalToolName, args: Record<string, unkno
 async function fleetContext(ctx: ToolContext): Promise<Record<string, unknown>> {
   const nodes: Record<string, unknown>[] = await ctx.control.listNodes();
   const enabled = nodes.filter((node) => node.enabled !== 0 && node.enabled !== false);
-  const results = await Promise.all(enabled.map((node) => nodeContext(node, ctx)));
-  return { nodes: results, shared: await buildSharedContext(ctx) };
+  const defaultId = await defaultNodeId(ctx);
+  const results = await Promise.all(enabled.map((node) => nodeContext(node, ctx, defaultId)));
+  return { nodes: results, shared: await buildSharedContext(ctx), default_node: defaultId };
 }
 
 function deviceCapabilities(capabilities: unknown): string[] {
@@ -568,7 +710,7 @@ function deviceCapabilities(capabilities: unknown): string[] {
   return out;
 }
 
-async function nodeContext(node: Record<string, unknown>, ctx: ToolContext): Promise<Record<string, unknown>> {
+async function nodeContext(node: Record<string, unknown>, ctx: ToolContext, defaultId: string): Promise<Record<string, unknown>> {
   const nodeId = String(node.id ?? "");
   const entry: Record<string, unknown> = {
     node_id: node.public_id,
@@ -579,6 +721,7 @@ async function nodeContext(node: Record<string, unknown>, ctx: ToolContext): Pro
     arch: node.arch ?? "",
     capabilities: deviceCapabilities(node.capabilities),
   };
+  if (defaultId && String(node.public_id) === defaultId) entry.is_default = true;
   const capabilities: string[] = Array.isArray(node.capabilities) ? node.capabilities : [];
   if (!capabilities.includes(TOOL.AGENTDOCK_CONTEXT)) {
     entry.error = "节点未提供 agentdock_context";

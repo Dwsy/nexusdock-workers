@@ -6,6 +6,7 @@ import type {
   EmbeddingStatus,
   McpSettings,
   NodeRecord,
+  NodeSettingsView,
   PairingCodeResponse,
   SessionInfo,
   UserSessionRecord,
@@ -58,6 +59,13 @@ export function SettingsPage({
   const [nodesError, setNodesError] = useState<unknown>(null);
   const [nodesNotice, setNodesNotice] = useState<string | null>(null);
 
+  // Default node
+  const [nodeSettings, setNodeSettings] = useState<NodeSettingsView | null>(null);
+  const [defaultNodeDraft, setDefaultNodeDraft] = useState("");
+  const [defaultNodeSaving, setDefaultNodeSaving] = useState(false);
+  const [defaultNodeError, setDefaultNodeError] = useState<unknown>(null);
+  const [defaultNodeNotice, setDefaultNodeNotice] = useState<string | null>(null);
+
   const loadSessions = useCallback(async () => {
     setSessionsLoading(true);
     setSessionsError(null);
@@ -104,11 +112,23 @@ export function SettingsPage({
     }
   }, []);
 
+  const loadNodeSettings = useCallback(async () => {
+    setDefaultNodeError(null);
+    try {
+      const res = await apiRequest<NodeSettingsView>("/v1/settings/nodes");
+      setNodeSettings(res);
+      setDefaultNodeDraft(res.default_node_id ?? "");
+    } catch (err) {
+      setDefaultNodeError(err);
+    }
+  }, []);
+
   useEffect(() => {
     if (tab === "account") void loadSessions();
     if (tab === "mcp") void loadMcp();
     if (tab === "ai") void loadAi();
-  }, [tab, loadSessions, loadMcp, loadAi]);
+    if (tab === "nodes") void loadNodeSettings();
+  }, [tab, loadSessions, loadMcp, loadAi, loadNodeSettings]);
 
   const handleLogoutOthers = async () => {
     setSessionsError(null);
@@ -210,6 +230,26 @@ export function SettingsPage({
       setAiError(err);
     } finally {
       setTestingTarget(null);
+    }
+  };
+
+  const handleSaveDefaultNode = async () => {
+    if (defaultNodeSaving) return;
+    setDefaultNodeSaving(true);
+    setDefaultNodeError(null);
+    setDefaultNodeNotice(null);
+    try {
+      const res = await apiRequest<NodeSettingsView>("/v1/settings/nodes", {
+        method: "POST",
+        body: { default_node_id: defaultNodeDraft },
+      });
+      setNodeSettings(res);
+      setDefaultNodeDraft(res.default_node_id ?? "");
+      setDefaultNodeNotice(t("settings.nodes.defaultSaved"));
+    } catch (err) {
+      setDefaultNodeError(err);
+    } finally {
+      setDefaultNodeSaving(false);
     }
   };
 
@@ -592,7 +632,47 @@ export function SettingsPage({
       )}
 
       {tab === "nodes" && (
-        <section className="nx-card nx-node-settings" aria-labelledby="node-settings-title">
+        <div>
+          <section className="nx-card" aria-labelledby="default-node-title">
+            <div className="nx-card-head">
+              <h2 className="nx-card-title" id="default-node-title">{t("settings.nodes.defaultTitle")}</h2>
+              <button type="button" className="nx-btn is-sm" onClick={() => void loadNodeSettings()}>
+                <RefreshCw size={13} />
+                {t("common.refresh")}
+              </button>
+            </div>
+
+            <p className="nx-muted" style={{ marginBottom: 12 }}>{t("settings.nodes.defaultHint")}</p>
+
+            {defaultNodeNotice && <div className="nx-alert is-success" role="status">{defaultNodeNotice}</div>}
+            {defaultNodeError != null && <ErrorBanner error={defaultNodeError} onRetry={() => void loadNodeSettings()} />}
+
+            <div className="nx-field">
+              <label className="nx-field-label" htmlFor="default-node-select">{t("settings.nodes.defaultLabel")}</label>
+              <div className="nx-row">
+                <select
+                  id="default-node-select"
+                  className="nx-select"
+                  value={defaultNodeDraft}
+                  disabled={defaultNodeSaving}
+                  onChange={(e) => setDefaultNodeDraft(e.target.value)}
+                >
+                  <option value="">{t("settings.nodes.defaultNone")}</option>
+                  {(nodeSettings?.nodes ?? []).map((n) => (
+                    <option key={n.node_id} value={n.node_id}>
+                      {n.name || t("settings.nodes.unnamed")} (#{n.node_id})
+                    </option>
+                  ))}
+                </select>
+                <button type="button" className="nx-btn is-sm is-primary" disabled={defaultNodeSaving} onClick={() => void handleSaveDefaultNode()}>
+                  <Save size={13} />
+                  {defaultNodeSaving ? t("common.saving") : t("common.save")}
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <section className="nx-card nx-node-settings" aria-labelledby="node-settings-title">
           <div className="nx-card-head nx-node-settings-head">
             <div>
               <h2 className="nx-card-title" id="node-settings-title">{t("settings.nodes.title")}</h2>
@@ -671,6 +751,7 @@ export function SettingsPage({
             </ul>
           )}
         </section>
+        </div>
       )}
     </div>
   );

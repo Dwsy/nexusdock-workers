@@ -46,6 +46,11 @@ export interface ToolContext {
    * does not need a second round trip; absent means "read it from the DO".
    */
   toolProfiles?: ToolProfileState;
+  /**
+   * Public id of the default node. Batched into the auth RPC as well; absent
+   * means "read it from the DO".
+   */
+  defaultNodeId?: string;
   /** Per-request W3C trace context & allow-listed upstream headers. */
   traceparent?: string;
   tracestate?: string;
@@ -56,6 +61,7 @@ export interface ToolContext {
 export interface McpRequestMeta {
   appsEnabled?: boolean;
   toolProfiles?: ToolProfileState;
+  defaultNodeId?: string;
   traceparent?: string;
   tracestate?: string;
   forwardHeaders?: Record<string, string>;

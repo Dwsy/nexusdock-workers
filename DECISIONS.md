@@ -299,6 +299,33 @@
 
 ---
 
+## D25 · 默认节点设置：未指定 node_id 时自动路由（2026-12-09）
+
+- **背景**：MCP 客户端（agent）调用节点工具时经常不传 `node_id`。现在 `node_id` 在 input schema 里是 required，缺了就直接报 `Unknown tool "X" and no node_id provided.`——客户端拿到的还是一个「工具存在但我不知道该传什么」的答复，只能靠提示词硬塞 `node_id`。节点少的时候这纯属多余动作，节点多起来更是一次踩坑。
+- **取证**：
+  1. `node_id` 只有三处来源，都在 `src/routes/mcp.ts` 的投影层：`withNodeId`（节点自发布工具）、`nodeWorkspaceContextInputSchema`（`workspace_context`，定义在契约镜像 `src/lib/mcp-contract.ts`）、以及 `callTool` 里从 `args.node_id` 取值再 `invokeNodeTool`。契约文件是协议镜像（agentdock-protocol v0.9.0），不能改——但投影层本来就是「按节点目录重新组装 schema」的地方，后处理不需要碰契约。
+  2. `tools/call` 的分叉点只有一处：Nexus 自有工具走 `nexusToolDefinitions` 的 handler，其余走节点路由。因此「没传 node_id」只有这一个入口需要兜底。
+  3. 存储先例是 D22 的 `app_meta.tool_profiles`：key/value 单行，`SCHEMA_VERSION` 不动，新表没有必要。
+  4. 热路径已经批量过一次：`authenticateMcpRequest` 一次返回 `appsEnabled` + `toolProfiles`，`/mcp` 不再为策略单独往返（AGENTS.md 的 D19 约束）。默认节点挂进同一个返回值即可，**不新增 DO RPC**。
+  5. 手动桥 `/mcp/manual` 有自己的解析逻辑 `resolveManualProviderNode`（唯一 provider → 唯一在线 provider → 报歧义），它的 `node_id` 可选性规则也与标准端点不同（多 provider 才 required）。
+  6. 节点身份有两套 id：内部 id（`node_xxx`）与 public_id（数字串，MCP 侧 `node_id` 用的就是它，见 `agentdock_node_public_ids`）。存设置必须存 public_id——客户端只认这个。
+- **选择**：
+  1. **服务端默认节点**，`GET/POST /v1/settings/nodes`，存 `app_meta.default_node_id`（存 public_id，空串表示清除）。控制台「系统与节点」页加一个原生 `<select>`。
+  2. **契约不动，投影层后处理**：`withOptionalNodeId` 在 `projectNodeTools` 里把 `node_id` 从 `required` 摘掉并改写描述（「省略时使用默认节点 <id>」），`workspace_context` 走同一条后处理。`src/lib/mcp-contract.ts` 保持逐字不变。
+  3. **`tools/call` 缺 `node_id` 时路由到默认节点**，三种失败分别说清楚：节点不存在 → 「Default node X is not a known node」；节点被停用 → 「Default node X is disabled」；节点不提供该工具 → 「Default node X does not provide tool Y; pass node_id explicitly」并列出候选节点。
+  4. **`agentdock_context` 补 `default_node`**，默认节点条目上标 `is_default: true`；`initialize` 的 instructions 追加一句「Default node is <id>; node_id may be omitted.」。没有默认节点时两者与现状逐字一致。
+  5. **手动桥单独处理**：默认节点只有在「已启用且确实发布该工具」时才优先，否则原样回落到 `resolveManualProviderNode`——手动桥存在的意义是保住模型上下文，不能因为默认节点不提供 `llm_wait` 就把整条链路堵死。`/mcp/manual` 的 `tools/list` 同理：只有默认节点确实发布该工具时才把 `node_id` 变成可选。
+  6. **节点删除时清空指向它的默认节点**（`deleteNode` 里一次 UPDATE），不留悬空设置。
+- **代价**：
+  - 默认节点被删后设置自动清空，**不会**自动迁移到别的节点——这是有意的：静默改路由比没有默认节点更危险。
+  - 默认节点不提供某个工具时**不静默回落**到别的节点，而是报错并列出候选。理由同上：agent 以为在 A 节点执行、实际在 B 节点执行，比直接失败难查得多。
+  - `tools/list` 的 schema 随默认节点变化，缓存了旧 schema 的客户端可能仍以为 `node_id` 必填——这不影响调用（显式传 `node_id` 始终有效），只影响「能不能省掉」。
+  - 默认节点是**全服务**设置：所有 MCP 客户端共享它，无法按客户端区分。
+  - `/mcp/manual` 的可选性规则比标准端点多一条分支（默认节点是否发布该工具），两处规则不完全对称是有意的——手动桥的 `node_id` 本来就是「多 provider 才必填」。
+- **验证**：`test/default-node.test.ts`（18 例）——未登录 GET/POST 401、无 CSRF 403、非法类型 400、未知节点 400 `UNKNOWN_NODE`、写入后 GET 读回、接受内部 id 并归一为 public_id、空串清除、节点删除后自动清除；HTTP 侧 `tools/list` 的 `node_id` 可选性与描述、`initialize` instructions；投影层用桩控制面断言「不带 node_id 的调用落到默认节点」、无默认节点时保留原错误文案、默认节点停用/不提供该工具时的报错文案、`agentdock_context` 的 `default_node` 与 `is_default`。测试用独立 `CONTROL_DO_NAME` 隔离，不污染其他套件。
+
+---
+
 ## 决策原则总结
 
 1. **取证优先**：限额、字节数、平台限制都联网/实测拿硬数字，不凭记忆（D9/D6/D12）。

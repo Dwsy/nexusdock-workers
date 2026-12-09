@@ -321,3 +321,17 @@ export interface ToolPolicyView {
   profiles: string[];
   tools: ToolPolicyTool[];
 }
+
+export interface NodeSettingsNode {
+  /** Public id of the node — the id MCP clients pass as `node_id`. */
+  node_id: string;
+  name: string;
+  online: boolean;
+  enabled: boolean;
+}
+
+export interface NodeSettingsView {
+  /** Public id of the default node; empty when none is configured. */
+  default_node_id: string;
+  nodes: NodeSettingsNode[];
+}

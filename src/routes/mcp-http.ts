@@ -73,6 +73,7 @@ export async function handleMcpHttp(
   const reqMeta = {
     appsEnabled: auth.appsEnabled,
     toolProfiles: auth.toolProfiles,
+    defaultNodeId: auth.defaultNodeId,
     traceparent: request.headers.get("traceparent") || undefined,
     tracestate: request.headers.get("tracestate") || undefined,
     forwardHeaders: buildForwardHeaders(request.headers),

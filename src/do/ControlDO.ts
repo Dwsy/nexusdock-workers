@@ -132,6 +132,7 @@ export class ControlDO extends DurableObject<Env> {
   private cachedMcpToken: string | null = null;
   private cachedMcpAppsEnabled: boolean | null = null;
   private cachedToolProfiles: ToolProfileState | null = null;
+  private cachedDefaultNodeId: string | null = null;
   private cachedEconomy: { key: string; cfg: EconomyConfig } | null = null;
 
   private getEconomy(): EconomyConfig {
@@ -1161,6 +1162,33 @@ export class ControlDO extends DurableObject<Env> {
     this.cachedToolProfiles = state;
   }
 
+  // =========================================================================
+  // Default node — where node tools go when the client omits `node_id`
+  // =========================================================================
+
+  /**
+   * Public id of the node that serves node tools when the MCP client omits
+   * `node_id`. Empty when no default node is configured.
+   */
+  async defaultNodeId(): Promise<string> {
+    this.ensure();
+    if (this.cachedDefaultNodeId !== null) return this.cachedDefaultNodeId;
+    const rows = this.sql.exec("SELECT value FROM app_meta WHERE key = 'default_node_id'").toArray() as { value: string }[];
+    const value = rows[0]?.value ?? "";
+    this.cachedDefaultNodeId = value;
+    return value;
+  }
+
+  /** Store the default node's public id; an empty string clears the setting. */
+  async saveDefaultNodeId(nodeId: string): Promise<void> {
+    this.ensure();
+    this.sql.exec(
+      "INSERT INTO app_meta(key, value) VALUES('default_node_id', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+      nodeId,
+    );
+    this.cachedDefaultNodeId = nodeId;
+  }
+
   /** Authenticate an MCP HTTP request and load mcp_apps_enabled in one DO RPC. */
   async authenticateMcpRequest(opts: {
     bearerToken?: string;
@@ -1171,14 +1199,16 @@ export class ControlDO extends DurableObject<Env> {
     session?: { userId: string; username: string };
     appsEnabled: boolean;
     toolProfiles: ToolProfileState;
+    defaultNodeId: string;
   }> {
     this.ensure();
     const appsEnabled = await this.mcpAppsEnabled();
     const toolProfiles = await this.toolProfileState();
+    const defaultNodeId = await this.defaultNodeId();
     if (opts.bearerToken !== undefined) {
-      if (!opts.bearerToken) return { authorized: false, appsEnabled, toolProfiles };
+      if (!opts.bearerToken) return { authorized: false, appsEnabled, toolProfiles, defaultNodeId };
       if (await this.verifyMcpToken(opts.bearerToken)) {
-        return { authorized: true, appsEnabled, toolProfiles };
+        return { authorized: true, appsEnabled, toolProfiles, defaultNodeId };
       }
       const oauth = await this.authenticateAccess(opts.bearerToken, opts.userAgent ?? "");
       if (oauth) {
@@ -1187,9 +1217,10 @@ export class ControlDO extends DurableObject<Env> {
           session: { userId: oauth.userId, username: "oauth-user" },
           appsEnabled,
           toolProfiles,
+          defaultNodeId,
         };
       }
-      return { authorized: false, appsEnabled, toolProfiles };
+      return { authorized: false, appsEnabled, toolProfiles, defaultNodeId };
     }
     if (opts.sessionToken) {
       const s = await this.getSession(opts.sessionToken);
@@ -1199,10 +1230,11 @@ export class ControlDO extends DurableObject<Env> {
           session: { userId: s.userId, username: s.username },
           appsEnabled,
           toolProfiles,
+          defaultNodeId,
         };
       }
     }
-    return { authorized: false, appsEnabled, toolProfiles };
+    return { authorized: false, appsEnabled, toolProfiles, defaultNodeId };
   }
 
   // =========================================================================
@@ -1521,6 +1553,13 @@ export class ControlDO extends DurableObject<Env> {
       this.sql.exec("UPDATE auth_tokens SET revoked_at=? WHERE subject_type='device' AND subject_id=? AND revoked_at IS NULL", nowISO(), nodeId);
       this.sql.exec("DELETE FROM agentdock_node_public_ids WHERE node_id=?", nodeId);
       this.sql.exec("DELETE FROM agentdock_devices WHERE id=?", nodeId);
+      // A default node that no longer exists must not keep routing calls.
+      const defaultRows = this.sql.exec("SELECT value FROM app_meta WHERE key = 'default_node_id'").toArray() as { value: string }[];
+      const storedDefault = defaultRows[0]?.value ?? "";
+      if (storedDefault && (storedDefault === node.public_id || storedDefault === node.id)) {
+        this.sql.exec("UPDATE app_meta SET value = '' WHERE key = 'default_node_id'");
+        this.cachedDefaultNodeId = "";
+      }
     });
     return { ok: true };
   }
