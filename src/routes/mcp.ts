@@ -35,7 +35,7 @@ import { applyMarkdownPatch, unifiedDiff, updateMarkdownFacts } from "../lib/mar
 import { buildFrontmatter } from "../lib/frontmatter";
 import { isAllowedRecallPath } from "../lib/recall-schema";
 import { embedTexts } from "../lib/embedding";
-import { serverInfoIcons } from "../lib/icons";
+import { loadIconSvg, serverInfoIcons } from "../lib/icons";
 
 /**
  * Rules shared by every AgentDock node. Ported from
@@ -162,7 +162,7 @@ async function dispatch(
           name: "nexusdock",
           title: "NexusDock",
           version: "0.1.0-workers",
-          icons: serverInfoIcons(ctx.publicUrl),
+          icons: serverInfoIcons(ctx.publicUrl, await loadIconSvg(ctx.env, ctx.publicUrl)),
           websiteUrl: ctx.publicUrl || undefined,
         },
         instructions,
@@ -435,7 +435,7 @@ async function dispatchManual(
           name: "nexusdock-manual-llm",
           title: "NexusDock Manual LLM",
           version: "0.1.0-workers",
-          icons: serverInfoIcons(ctx.publicUrl),
+          icons: serverInfoIcons(ctx.publicUrl, await loadIconSvg(ctx.env, ctx.publicUrl)),
           websiteUrl: ctx.publicUrl || undefined,
         },
         instructions: MANUAL_MCP_INSTRUCTIONS,

@@ -384,17 +384,25 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
           const h = new Headers(asset.headers);
           if (bundledAsset) h.set("Cache-Control", "public, max-age=31536000, immutable");
           else if (uiFile) h.set("Cache-Control", "no-cache");
-          else if (iconAsset) h.set("Cache-Control", "public, max-age=86400");
+          else if (iconAsset) {
+            h.set("Cache-Control", "public, max-age=86400");
+            // 图标是给第三方宿主页用的（MCP 客户端跨源取 MCP 服务器头像），
+            // 必须允许跨源加载与跨源读取，否则 CORP/CORS 会再挡一道。
+            h.set("Cross-Origin-Resource-Policy", "cross-origin");
+            h.set("Access-Control-Allow-Origin", "*");
+          }
           return withHeaders(new Response(asset.body, { status: asset.status, headers: h }), requestId);
         }
       }
       // SPA fallback: serve index.html for /, /login, /ui/*, and client routes.
-      if (method === "GET" && (path === "/" || path === "/login" || path === "/change-password" || path.startsWith("/ui/") || !path.includes("."))) {
+      // HEAD 也要应答（爬虫、链接预览会先 HEAD 探活），但不带 body。
+      if ((method === "GET" || method === "HEAD") && (path === "/" || path === "/login" || path === "/change-password" || path.startsWith("/ui/") || !path.includes("."))) {
         const index = await env.ASSETS.fetch(new Request(new URL("/index.html", request.url).toString()));
         if (index.status === 200) {
           const h = new Headers(index.headers);
           h.set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
-          return withHeaders(new Response(index.body, { status: 200, headers: h }), requestId);
+          const body = method === "HEAD" ? null : index.body;
+          return withHeaders(new Response(body, { status: 200, headers: h }), requestId);
         }
       }
     }
@@ -451,7 +459,8 @@ function applySecurityHeaders(h: Headers, requestId: string, cacheControl?: stri
     h.set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'");
   }
   h.set("Cross-Origin-Opener-Policy", "same-origin");
-  h.set("Cross-Origin-Resource-Policy", "same-origin");
+  // 图标类资源会显式改成 cross-origin（见静态资源分支），别覆盖掉。
+  if (!h.has("Cross-Origin-Resource-Policy")) h.set("Cross-Origin-Resource-Policy", "same-origin");
   h.set("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
   for (const [k, v] of Object.entries(nexusIdentityHeaders())) {
     h.set(k, v);
