@@ -263,12 +263,24 @@ export class ControlDO extends DurableObject<Env> {
     const dayStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
     const dayFraction = Math.min(1, Math.max(0, (Date.now() - dayStart) / 86_400_000));
 
-    const recentErrors = this.sql
+    // The ops_errors ring keeps the last 100 server-side errors forever. Listing
+    // them raw makes the UI show month-old failures as if they were current, so
+    // split the ring into a time window (what "recent" means) and a history
+    // summary (when the last failure actually happened).
+    const errorWindowHours = 24;
+    const windowStart = Date.now() - errorWindowHours * 3_600_000;
+    const errorRing = this.sql
       .exec(
         `SELECT at, request_id, method, path, code, status, message
-         FROM ops_errors ORDER BY id DESC LIMIT 20`,
+         FROM ops_errors ORDER BY id DESC LIMIT 100`,
       )
-      .toArray();
+      .toArray() as { at: string; request_id: string; method: string; path: string; code: string; status: number; message: string }[];
+    const inWindow = (e: { at: string }) => {
+      const t = Date.parse(e.at);
+      return Number.isFinite(t) && t >= windowStart;
+    };
+    const recentErrors = errorRing.filter(inWindow).slice(0, 20);
+    const lastError = errorRing[0] ?? null;
 
     return {
       nodes: { total, online },
@@ -280,6 +292,16 @@ export class ControlDO extends DurableObject<Env> {
         note: "estimate from ECONOMY config; Cloudflare does not expose live per-day counters",
       },
       recent_errors: recentErrors,
+      error_window_hours: errorWindowHours,
+      error_summary: {
+        window_hours: errorWindowHours,
+        count: recentErrors.length,
+        retained_total: errorRing.length,
+        last_error_at: lastError?.at ?? null,
+        last_error_code: lastError?.code ?? null,
+        last_error_path: lastError?.path ?? null,
+        last_error_status: lastError?.status ?? null,
+      },
     };
   }
 
