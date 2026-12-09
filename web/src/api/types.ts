@@ -85,6 +85,16 @@ export interface OpsReport {
     note?: string;
   };
   recent_errors?: OpsErrorRecord[];
+  error_window_hours?: number;
+  error_summary?: {
+    window_hours?: number;
+    count?: number;
+    retained_total?: number;
+    last_error_at?: string | null;
+    last_error_code?: string | null;
+    last_error_path?: string | null;
+    last_error_status?: number | null;
+  };
 }
 
 export interface NodeRecord {
