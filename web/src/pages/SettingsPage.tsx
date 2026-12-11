@@ -3,7 +3,6 @@ import { KeyRound, Monitor, Plus, RefreshCw, Save, Trash2 } from "lucide-react";
 import { apiRequest } from "../api/client";
 import type {
   AiSettings,
-  EmbeddingStatus,
   McpSettings,
   NodeRecord,
   NodeSettingsView,
@@ -46,12 +45,11 @@ export function SettingsPage({
 
   // AI settings
   const [ai, setAi] = useState<AiSettings | null>(null);
-  const [embStatus, setEmbStatus] = useState<EmbeddingStatus | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiSaving, setAiSaving] = useState(false);
   const [aiError, setAiError] = useState<unknown>(null);
   const [aiNotice, setAiNotice] = useState<string | null>(null);
-  const [testingTarget, setTestingTarget] = useState<"embedding" | "stage3" | null>(null);
+  const [testingStage3, setTestingStage3] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string; latency_ms?: number } | null>(null);
 
   // Nodes
@@ -96,15 +94,10 @@ export function SettingsPage({
     setAiLoading(true);
     setAiError(null);
     try {
-      const [settingsRes, statusRes] = await Promise.all([
-        apiRequest<AiSettings>("/v1/settings/ai"),
-        apiRequest<EmbeddingStatus>("/v1/embeddings/status"),
-      ]);
+      const settingsRes = await apiRequest<AiSettings>("/v1/settings/ai");
       setAi({
-        embedding: { ...settingsRes.embedding, api_key: "" },
         stage3: { ...settingsRes.stage3, api_key: "" },
       });
-      setEmbStatus(statusRes);
     } catch (err) {
       setAiError(err);
     } finally {
@@ -190,13 +183,6 @@ export function SettingsPage({
     setAiNotice(null);
     try {
       const payload: Record<string, unknown> = {
-        embedding: {
-          enabled: ai.embedding.enabled,
-          endpoint: ai.embedding.endpoint,
-          model: ai.embedding.model,
-          timeout_seconds: Number(ai.embedding.timeout_seconds) || 30,
-          ...(ai.embedding.api_key ? { api_key: ai.embedding.api_key } : {}),
-        },
         stage3: {
           enabled: ai.stage3.enabled,
           endpoint: ai.stage3.endpoint,
@@ -216,20 +202,20 @@ export function SettingsPage({
     }
   };
 
-  const handleTestAi = async (target: "embedding" | "stage3") => {
-    setTestingTarget(target);
+  const handleTestStage3 = async () => {
+    setTestingStage3(true);
     setTestResult(null);
     setAiError(null);
     try {
       const res = await apiRequest<{ ok: boolean; message: string; latency_ms?: number }>(
-        `/v1/settings/ai/test/${target}`,
+        "/v1/settings/ai/test/stage3",
         { method: "POST" },
       );
       setTestResult(res);
     } catch (err) {
       setAiError(err);
     } finally {
-      setTestingTarget(null);
+      setTestingStage3(false);
     }
   };
 
@@ -472,11 +458,6 @@ export function SettingsPage({
         <div>
           <div className="nx-alert is-info" style={{ marginBottom: 14 }}>
             {t("settings.ai.workersNote")}
-            {embStatus && (
-              <div className="nx-mono" style={{ marginTop: 4, fontSize: 12 }}>
-                {t("settings.ai.currentMode")}: {embStatus.mode}
-              </div>
-            )}
           </div>
 
           {aiNotice && <div className="nx-alert is-success" style={{ marginBottom: 12 }}>{aiNotice}</div>}
@@ -494,78 +475,14 @@ export function SettingsPage({
             <form onSubmit={(e) => void handleSaveAi(e)}>
               <section className="nx-card">
                 <div className="nx-card-head">
-                  <h2 className="nx-card-title">{t("settings.ai.embeddingTitle")}</h2>
-                  <button
-                    type="button"
-                    className="nx-btn is-sm"
-                    disabled={testingTarget === "embedding"}
-                    onClick={() => void handleTestAi("embedding")}
-                  >
-                    {testingTarget === "embedding" ? t("settings.ai.testing") : t("settings.ai.test")}
-                  </button>
-                </div>
-
-                <label className="nx-row" style={{ marginBottom: 12, cursor: "pointer" }}>
-                  <input
-                    type="checkbox"
-                    checked={ai.embedding.enabled}
-                    onChange={(e) => setAi({ ...ai, embedding: { ...ai.embedding, enabled: e.target.checked } })}
-                  />
-                  <span>{t("settings.ai.enabled")}</span>
-                </label>
-
-                <div className="nx-form-grid">
-                  <div className="nx-field">
-                    <label className="nx-field-label">{t("settings.ai.endpoint")}</label>
-                    <input
-                      className="nx-input nx-mono"
-                      value={ai.embedding.endpoint}
-                      onChange={(e) => setAi({ ...ai, embedding: { ...ai.embedding, endpoint: e.target.value } })}
-                    />
-                  </div>
-                  <div className="nx-field">
-                    <label className="nx-field-label">{t("settings.ai.model")}</label>
-                    <input
-                      className="nx-input nx-mono"
-                      value={ai.embedding.model}
-                      onChange={(e) => setAi({ ...ai, embedding: { ...ai.embedding, model: e.target.value } })}
-                    />
-                  </div>
-                  <div className="nx-field">
-                    <label className="nx-field-label">
-                      {t("settings.ai.apiKey")}
-                      {ai.embedding.has_key && <span className="nx-muted"> · {t("settings.ai.keyConfigured")}</span>}
-                    </label>
-                    <input
-                      className="nx-input nx-mono"
-                      type="password"
-                      value={ai.embedding.api_key ?? ""}
-                      onChange={(e) => setAi({ ...ai, embedding: { ...ai.embedding, api_key: e.target.value } })}
-                    />
-                  </div>
-                  <div className="nx-field">
-                    <label className="nx-field-label">{t("settings.ai.timeout")}</label>
-                    <input
-                      className="nx-input nx-mono"
-                      type="number"
-                      min={1}
-                      value={ai.embedding.timeout_seconds}
-                      onChange={(e) => setAi({ ...ai, embedding: { ...ai.embedding, timeout_seconds: Number(e.target.value) } })}
-                    />
-                  </div>
-                </div>
-              </section>
-
-              <section className="nx-card">
-                <div className="nx-card-head">
                   <h2 className="nx-card-title">{t("settings.ai.stage3Title")}</h2>
                   <button
                     type="button"
                     className="nx-btn is-sm"
-                    disabled={testingTarget === "stage3"}
-                    onClick={() => void handleTestAi("stage3")}
+                    disabled={testingStage3}
+                    onClick={() => void handleTestStage3()}
                   >
-                    {testingTarget === "stage3" ? t("settings.ai.testing") : t("settings.ai.test")}
+                    {testingStage3 ? t("settings.ai.testing") : t("settings.ai.test")}
                   </button>
                 </div>
 

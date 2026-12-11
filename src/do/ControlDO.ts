@@ -26,14 +26,16 @@ import { AppError } from "../lib/errors";
 import { equivalentResourceUri, isAllowedMcpResource } from "../lib/oauth";
 import { economyFromEnv, estimateDailyWritesPerNode, type EconomyConfig } from "../lib/economy";
 import { nexusServerMeta } from "../lib/protocol";
+import { TOOL_PRESENTATIONS } from "../lib/mcp-contract";
 import {
   defaultToolProfileState,
   parseToolProfileState,
   serializeToolProfileState,
+  isToolEnabled,
+  TOOL_PROFILE_STATE_VERSION,
   type ToolProfileState,
 } from "../lib/tool-profiles";
 import type { NodeDO } from "./NodeDO";
-import type { RecallDO } from "./RecallDO";
 
 const OAUTH_USER_AGENT_LIMIT = 512;
 const OAUTH_MCP_TOUCH_MS = 5 * 60_000;
@@ -78,7 +80,6 @@ async function prepareOAuthTokens() {
 export interface Env {
   CONTROL: DurableObjectNamespace<ControlDO>;
   NODE: DurableObjectNamespace<NodeDO>;
-  RECALL: DurableObjectNamespace<RecallDO>;
   PUBLIC_URL: string;
   NEXUS_MASTER_SECRET?: string;
   NEXUS_ADMIN_BOOTSTRAP?: string;
@@ -144,6 +145,14 @@ export class ControlDO extends DurableObject<Env> {
   }
 
   private buildSchema(): void {
+    // SCHEMA_VERSION 6 removes embedding-only columns and CHECK values.
+    // CREATE IF NOT EXISTS cannot drop them, so rebuild these two AI tables.
+    // SCHEMA_VERSION 7 adds the bounded trace_events ring for /v1/system/traces.
+    // ensure() short-circuits when the stored version already matches, so the
+    // version bump is what forces existing stores to build the new table on
+    // their first request after deploy (buildSchema is IF NOT EXISTS throughout).
+    this.sql.exec("DROP TABLE IF EXISTS runtime_ai_settings");
+    this.sql.exec("DROP TABLE IF EXISTS runtime_ai_setting_secrets");
     for (const stmt of splitStatements(CONTROL_SCHEMA)) {
       this.sql.exec(stmt);
     }
@@ -243,6 +252,82 @@ export class ControlDO extends DurableObject<Env> {
   }
 
   /**
+   * 端到端 MCP 调用链（哪个客户端、哪个工具、哪个节点、结果、耗时）。
+   *
+   * 既有数据拼不出这条链：audit_events 只在管理动作（登录/令牌重置/配对）
+   * 里写，tools/call 从不落库；ops_errors 只有 5xx；节点表只有心跳。
+   * 因此单独落一张有界环形表 trace_events（上限 200 条，写法同 ops_errors）。
+   *
+   * Economy 取舍：ECONOMY_MODE 开且 audit 关闭（ECONOMY_AUDIT≠on）时完全不写
+   * trace —— 与 audit() 同一条省流开关。写入点只在 mcp.ts 的 tools/call
+   *（含 manual）成功/失败各一条；trace 本身的 RPC 失败绝不影响工具结果。
+   * 字段一律截断，trace_id 只留 W3C traceparent 的 trace-id 段（32 hex）。
+   */
+  async recordTrace(entry: {
+    traceparent?: string;
+    tool: string;
+    nodeId?: string;
+    nodeName?: string;
+    client?: string;
+    status: "success" | "error";
+    durationMs?: number | null;
+    message?: string;
+    /** 仅测试注入：覆盖 economy 配置（生产代码不要传）。 */
+    economyOverride?: EconomyConfig;
+  }): Promise<void> {
+    this.ensure();
+    const eco = entry.economyOverride ?? this.getEconomy();
+    if (eco.enabled && !eco.auditEnabled) return;
+    const traceId = parseTraceId(entry.traceparent ?? "");
+    this.sql.exec(
+      `INSERT INTO trace_events(at, traceparent, tool, node_id, node_name, client, status, duration_ms, message)
+       VALUES(?,?,?,?,?,?,?,?,?)`,
+      nowISO(),
+      traceId,
+      String(entry.tool ?? "").slice(0, 128),
+      String(entry.nodeId ?? "").slice(0, 64),
+      String(entry.nodeName ?? "").slice(0, 200),
+      String(entry.client ?? "").slice(0, 200),
+      entry.status,
+      typeof entry.durationMs === "number" && Number.isFinite(entry.durationMs)
+        ? Math.max(0, Math.round(entry.durationMs))
+        : null,
+      String(entry.message ?? "").slice(0, 500),
+    );
+    this.sql.exec("DELETE FROM trace_events WHERE id <= (SELECT id FROM trace_events ORDER BY id DESC LIMIT 1 OFFSET 200)");
+  }
+
+  /** 最近 MCP 调用链（时间倒序，有界）。trace_id 为 traceparent 的 short id。 */
+  async tracesReport(limit = 50): Promise<Record<string, unknown>> {
+    this.ensure();
+    const bounded = Math.min(Math.max(Math.floor(Number(limit) || 50), 1), 200);
+    const rows = this.sql
+      .exec(
+        `SELECT at, traceparent, tool, node_id, node_name, client, status, duration_ms, message
+         FROM trace_events ORDER BY id DESC LIMIT ?`,
+        bounded,
+      )
+      .toArray() as {
+        at: string; traceparent: string; tool: string; node_id: string; node_name: string;
+        client: string; status: string; duration_ms: number | null; message: string;
+      }[];
+    return {
+      items: rows.map((r) => ({
+        at: r.at,
+        trace_id: shortTraceId(r.traceparent),
+        tool: r.tool,
+        node_id: r.node_id,
+        node_name: r.node_name || undefined,
+        client: r.client || undefined,
+        status: r.status,
+        duration_ms: r.duration_ms ?? undefined,
+        message: r.message || undefined,
+      })),
+      note: "bounded ring of the last 200 MCP tools/call traces; skipped when economy mode is on and audit is off",
+    };
+  }
+
+  /**
    * Operations snapshot: live node counts, today's estimated rows written, and
    * the most recent server-side errors. Writes are estimates (Cloudflare does
    * not expose per-day counters to the Worker), clearly labelled as such.
@@ -323,6 +408,142 @@ export class ControlDO extends DurableObject<Env> {
       contract_version: CONTRACT_VERSION,
       database: integrity,
       schema_version: SCHEMA_VERSION,
+    };
+  }
+
+  /**
+   * C2 diagnostic bundle: a read-only, redacted aggregate for support.
+   *
+   * Every section is assembled from existing reports; the only new query is
+   * the node list, and it selects an explicit safe column allow-list — never
+   * SELECT * — so secret-bearing columns cannot leak by construction:
+   *   users.password_hash/password_algorithm, user_sessions.token_hash,
+   *   auth_tokens.token_hash, oauth token hashes, app_meta.master_secret
+   *   (and the MCP access token / stage3 api key ciphertexts in app_meta),
+   *   agentdock_pairing_codes.code_hash, agentdock_devices.tool_contract_hash.
+   * Tool policy contributes only the profile name and enabled/disabled
+   * counts — never the allow-list of names, never any credential.
+   * Trace `client` (raw User-Agent) is dropped; ops messages are truncated
+   * because 5xx text can echo request input.
+   */
+  async diagnosticReport(opts: { tracesLimit?: number } = {}): Promise<Record<string, unknown>> {
+    this.ensure();
+    const rawLimit = Number(opts.tracesLimit);
+    const tracesLimit = Number.isFinite(rawLimit) && rawLimit > 0
+      ? Math.min(Math.max(Math.floor(rawLimit), 1), 50)
+      : 20;
+
+    const [system, opsRaw, usage, traces, toolState, toolGroups] = await Promise.all([
+      this.systemStatus(),
+      this.opsReport(),
+      this.usageReport(),
+      this.tracesReport(tracesLimit),
+      this.toolProfileState(),
+      this.listNodeTools(),
+    ]);
+
+    const ops = opsRaw as {
+      nodes?: { total: number; online: number };
+      today_estimated_writes?: unknown;
+      recent_errors?: { at: string; request_id: string; method: string; path: string; code: string; status: number; message: string }[];
+      error_window_hours?: number;
+      error_summary?: unknown;
+    };
+    const recentErrors = (ops.recent_errors ?? []).map((e) => ({
+      at: e.at,
+      request_id: e.request_id,
+      method: e.method,
+      path: e.path,
+      code: e.code,
+      status: e.status,
+      message: String(e.message ?? "").slice(0, 200),
+    }));
+
+    const traceItems = ((traces as { items?: Record<string, unknown>[] }).items ?? []).map((item) => ({
+      at: item.at,
+      trace_id: item.trace_id,
+      tool: item.tool,
+      node_id: item.node_id,
+      node_name: item.node_name,
+      status: item.status,
+      duration_ms: item.duration_ms,
+      message: item.message,
+    }));
+
+    // Safe node projection (explicit allow-list; see the doc comment above).
+    const nodeRows = this.sql
+      .exec(
+        `SELECT d.name AS name, d.version AS version, COALESCE(o.online, 0) AS online,
+                COALESCE(o.last_heartbeat_at, d.last_seen_at) AS last_seen,
+                d.capabilities_json AS capabilities_json
+         FROM agentdock_devices d LEFT JOIN node_online o ON o.node_id = d.id
+         ORDER BY d.created_at DESC`,
+      )
+      .toArray() as {
+        name: string; version: string; online: number; last_seen: string | null; capabilities_json: string;
+      }[];
+    const nodes = nodeRows.map((r) => {
+      let capabilitiesCount = 0;
+      try {
+        const parsed: unknown = JSON.parse(r.capabilities_json ?? "[]");
+        if (Array.isArray(parsed)) capabilitiesCount = parsed.length;
+      } catch { /* malformed legacy row counts as zero */ }
+      return {
+        name: r.name,
+        version: r.version || "",
+        online: r.online === 1,
+        last_seen: r.last_seen,
+        capabilities_count: capabilitiesCount,
+      };
+    });
+
+    // Tool-policy summary: profile name + enabled/disabled counts only.
+    // The registry mirrors handleToolsRoute's toolRegistry() — Nexus-owned
+    // canonical tools plus every tool an enabled node publishes, by name.
+    const registry = new Set<string>(TOOL_PRESENTATIONS.map((p) => p.name));
+    for (const group of toolGroups) {
+      for (const tool of group.tools) {
+        const name = typeof tool?.name === "string" ? tool.name : "";
+        if (name) registry.add(name);
+      }
+    }
+    let enabledCount = 0;
+    for (const name of registry) {
+      if (isToolEnabled(toolState, name)) enabledCount += 1;
+    }
+    const activeProfile = toolState.active_profile;
+    const toolPolicySummary = {
+      active_profile: activeProfile,
+      is_default_profile: activeProfile === "default",
+      state_version: TOOL_PROFILE_STATE_VERSION,
+      saved_profiles: Object.keys(toolState.profiles).length,
+      total_tools: registry.size,
+      enabled: enabledCount,
+      disabled: registry.size - enabledCount,
+    };
+
+    const eco = this.getEconomy();
+    return {
+      ok: true,
+      generated_at: nowISO(),
+      system,
+      ops: {
+        nodes: ops.nodes,
+        today_estimated_writes: ops.today_estimated_writes,
+        recent_errors: recentErrors,
+        error_window_hours: ops.error_window_hours,
+        error_summary: ops.error_summary,
+      },
+      traces: { items: traceItems, note: (traces as { note?: string }).note },
+      usage,
+      tool_policy_summary: toolPolicySummary,
+      nodes,
+      economy: {
+        enabled: eco.enabled,
+        alarmWindowMs: eco.alarmWindowMs,
+        touchIntervalMs: eco.touchIntervalMs,
+        auditEnabled: eco.auditEnabled,
+      },
     };
   }
 
@@ -717,17 +938,17 @@ export class ControlDO extends DurableObject<Env> {
   }
 
   // =========================================================================
-  // P8 — AI settings (embedding / stage3), secrets AES-GCM encrypted
+  // P8 — AI settings (stage3), secrets AES-GCM encrypted
   // =========================================================================
 
   async getAiSettings(): Promise<Record<string, unknown>> {
     this.ensure();
     const rows = this.sql.exec("SELECT value FROM app_meta WHERE key='ai_settings'").toArray() as { value: string }[];
     if (!rows[0]) return {
-      embedding: { enabled: false, endpoint: "", model: "BAAI/bge-m3", timeout_seconds: 30, has_key: false },
       stage3: { enabled: false, endpoint: "", model: "", timeout_seconds: 30, interval_minutes: 360, has_key: false },
     };
-    return JSON.parse(rows[0].value);
+    const stored = JSON.parse(rows[0].value) as Record<string, unknown>;
+    return { stage3: stored.stage3 ?? {} };
   }
 
   async updateAiSettings(input: Record<string, any>): Promise<Record<string, unknown>> {
@@ -735,15 +956,14 @@ export class ControlDO extends DurableObject<Env> {
     const current: any = await this.getAiSettings();
     const master = await this.masterSecret();
 
-    for (const kind of ["embedding", "stage3"] as const) {
-      const patch = input[kind];
-      if (!patch) continue;
-      const section = { ...current[kind] };
+    const patch = input.stage3;
+    if (patch) {
+      const section = { ...current.stage3 };
       if (typeof patch.enabled === "boolean") section.enabled = patch.enabled;
       if (typeof patch.endpoint === "string") section.endpoint = patch.endpoint.trim();
       if (typeof patch.model === "string") section.model = patch.model.trim();
       if (typeof patch.timeout_seconds === "number") section.timeout_seconds = Math.max(1, Math.min(300, patch.timeout_seconds));
-      if (kind === "stage3" && typeof patch.interval_minutes === "number") section.interval_minutes = Math.max(60, Math.min(10080, patch.interval_minutes));
+      if (typeof patch.interval_minutes === "number") section.interval_minutes = Math.max(60, Math.min(10080, patch.interval_minutes));
       const keyAction = patch.api_key?.action as string | undefined;
       if (keyAction === "replace" && typeof patch.api_key.value === "string" && patch.api_key.value) {
         section.key_ciphertext = await encryptBackup(master, "ai-settings", patch.api_key.value);
@@ -752,24 +972,10 @@ export class ControlDO extends DurableObject<Env> {
         section.key_ciphertext = "";
         section.has_key = false;
       }
-      current[kind] = section;
+      current.stage3 = section;
     }
     this.sql.exec("INSERT INTO app_meta(key,value) VALUES('ai_settings',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", JSON.stringify(current));
     return current;
-  }
-
-  /** Resolve the plaintext embedding config (decrypt key) for internal use. */
-  async embeddingConfig(): Promise<{ enabled: boolean; endpoint: string; model: string; apiKey?: string; timeoutMs: number }> {
-    this.ensure();
-    const settings: any = await this.getAiSettings();
-    const e = settings.embedding ?? {};
-    let apiKey: string | undefined;
-    if (e.key_ciphertext) {
-      try {
-        apiKey = await decryptBackup(await this.masterSecret(), "ai-settings", e.key_ciphertext);
-      } catch { apiKey = undefined; }
-    }
-    return { enabled: !!e.enabled, endpoint: e.endpoint ?? "", model: e.model ?? "BAAI/bge-m3", apiKey, timeoutMs: (e.timeout_seconds ?? 30) * 1000 };
   }
 
   /** Resolve the plaintext stage3 model config (decrypt key) for connection probes. */
@@ -1572,6 +1778,18 @@ function validNodeNameLocal(name: string): boolean {
   if (typeof name !== "string") return false;
   const n = [...name.trim()];
   return n.length >= 1 && n.length <= 100;
+}
+
+/** W3C traceparent `00-<trace-id>-<parent-id>-<flags>` -> trace-id 段；非法则原样截短。 */
+function parseTraceId(traceparent: string): string {
+  const parts = traceparent.trim().split("-");
+  const candidate = parts.length >= 2 ? parts[1] : parts[0] ?? "";
+  return /^[0-9a-f]{32}$/i.test(candidate) ? candidate.toLowerCase() : candidate.slice(0, 32);
+}
+
+/** 展示用 short id：trace-id 前 8 位；没有 traceparent 时为空串。 */
+function shortTraceId(traceId: string): string {
+  return traceId ? traceId.slice(0, 8) : "";
 }
 
 function normalizeList(v: unknown[] | undefined): string[] {

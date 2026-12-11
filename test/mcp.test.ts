@@ -91,8 +91,6 @@ it("tools/list returns Nexus tools without leaking handlers", async () => {
   const res = await rpc("tools/list", {}, { Authorization: `Bearer ${mcpToken}` });
   const names = (res.body.result.tools as { name: string }[]).map((t) => t.name);
   expect(names).toContain("agentdock_context");
-  expect(names).toContain("recall_search");
-  expect(names).toContain("workflow_template_manage");
   for (const t of res.body.result.tools as Record<string, unknown>[]) {
     expect(t).not.toHaveProperty("handler");
     expect(t.inputSchema).toBeTruthy();

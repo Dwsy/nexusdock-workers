@@ -97,6 +97,62 @@ export interface OpsReport {
   };
 }
 
+export interface TraceItem {
+  at: string;
+  trace_id: string;
+  tool: string;
+  node_id: string;
+  node_name?: string;
+  client?: string;
+  status: "success" | "error";
+  duration_ms?: number;
+  message?: string;
+}
+
+export interface TraceReport {
+  ok: boolean;
+  items: TraceItem[];
+  note?: string;
+}
+
+/** One node row of the C2 diagnostic bundle — safe projection only. */
+export interface DiagnosticNode {
+  name: string;
+  version: string;
+  online: boolean;
+  last_seen: string | null;
+  capabilities_count: number;
+}
+
+/** Tool-policy section of the diagnostic bundle: counts only, no credentials. */
+export interface DiagnosticToolPolicySummary {
+  active_profile: string;
+  is_default_profile: boolean;
+  state_version: number;
+  saved_profiles: number;
+  total_tools: number;
+  enabled: number;
+  disabled: number;
+}
+
+/** GET /v1/system/diagnostic — read-only redacted aggregate (see DECISIONS D26). */
+export interface DiagnosticReport {
+  ok: boolean;
+  generated_at: string;
+  system: SystemStatus;
+  ops: Omit<OpsReport, "ok">;
+  traces: TraceReport;
+  usage: UsageReport;
+  tool_policy_summary: DiagnosticToolPolicySummary;
+  nodes: DiagnosticNode[];
+  economy: {
+    enabled: boolean;
+    alarmWindowMs: number;
+    touchIntervalMs: number;
+    auditEnabled: boolean;
+  };
+}
+
 export interface NodeRecord {
   id: string;
   name: string;
@@ -120,51 +176,6 @@ export interface PairingCodeResponse {
   };
 }
 
-export interface RecallEntry {
-  path: string;
-  name: string;
-  type: "file";
-  title?: string;
-  summary?: string;
-  content?: string;
-  body?: string;
-  size_bytes?: number;
-  updated_at?: string;
-  created_at?: string;
-}
-
-export interface RecallCard {
-  path: string;
-  title?: string;
-  summary?: string;
-  category?: string;
-  tags?: string[];
-  updated_at?: string;
-  content?: string;
-}
-
-export interface RecallSearchResult {
-  path?: string;
-  id?: string;
-  title?: string;
-  snippet?: string;
-  score?: number;
-  vector_score?: number;
-}
-
-export interface WorkflowTemplate {
-  id: string;
-  version: string;
-  title?: string;
-  description?: string;
-  status?: string;
-  type?: string;
-  steps?: Array<{ id: string; title: string }>;
-  completion_conditions?: string[];
-  updated_at?: string;
-  created_at?: string;
-  [key: string]: unknown;
-}
 
 export interface RuntimeTask {
   id: string;
@@ -248,14 +259,6 @@ export interface McpSettings {
 }
 
 export interface AiSettings {
-  embedding: {
-    enabled: boolean;
-    endpoint: string;
-    model: string;
-    timeout_seconds: number;
-    has_key?: boolean;
-    api_key?: string;
-  };
   stage3: {
     enabled: boolean;
     endpoint: string;
@@ -265,42 +268,6 @@ export interface AiSettings {
     has_key?: boolean;
     api_key?: string;
   };
-}
-
-export interface EmbeddingStatus {
-  ok: boolean;
-  enabled: boolean;
-  endpoint: string;
-  model: string;
-  mode: string;
-}
-
-export interface EvolutionRecord {
-  evolution_id: string;
-  title?: string;
-  statement?: string;
-  type: string;
-  scope: string;
-  project: string;
-  device?: string;
-  canonical_key?: string;
-  status: string;
-  policy_version?: string;
-  revision: number;
-  support_count: number;
-  contradict_count: number;
-  source?: string;
-  tags?: string[];
-  evidence?: Array<{
-    ref: string;
-    relation: string;
-    task_id?: string;
-    rationale?: string;
-    recorded_at?: string;
-  }>;
-  superseded_by?: string;
-  created_at: string;
-  updated_at: string;
 }
 
 export interface ToolPolicyTool {

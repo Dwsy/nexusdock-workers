@@ -18,7 +18,6 @@
 - **Worker（`src/index.ts`、`src/routes/`）**：HTTP 路由、认证与 CSRF、MCP Streamable HTTP（`/mcp`、`/mcp/manual`、`/mcp/manual/nodes/:id`）、OAuth 2.0 / DCR、节点 Runtime 透传代理、云端工具策略（`/v1/settings/tools`）、服务器图标（`serverInfo.icons` + favicon/manifest）以及静态 Web UI
 - **ControlDO**：账号、会话、OAuth 授权、节点注册表、配对码、MCP Token、云端工具 Profile 与审计日志（单实例强一致 DO SQLite）
 - **NodeDO**（每节点一个）：WebSocket Hibernation 长连接、pending RPC、心跳 alarm 与 Artifact 分块传输
-- **RecallDO**：Recall 文档、工作流模板、卡片、加密私密笔记与生命周期记录（DO SQLite）
 - **Web UI（`web/` → `public/`）**：Workers 独立维护的 React/Vite 管理后台，通过 `npm run web:build` 构建
 - **Go 配套 CLI（`cli/`）**：零外部依赖的 `nexusdock-cli`，同时对接 `/v1/*` 控制面 API 与无状态 `/mcp` JSON-RPC 2.0
 
@@ -97,13 +96,14 @@ bash scripts/init-admin.sh
    - 可在 **设置 → 工具策略**（`/v1/settings/tools`）或通过 `nexusdock-cli policy` 精细控制 `/mcp` 暴露的工具白名单与 Profile。
    - 可在 **设置 → MCP 接入 → OAuth 客户端** 查看应用名称、User-Agent、最近请求时间并添加备注或单独撤销授权。
 
-MCP 暴露 8 个核心规范工具（`agentdock_context`、`workspace_context`、`recall_search`、`recall_read`、`recall_write`、`recall_maintain`、`private_note_manage`、`workflow_template_manage`）以及所有已连接节点上报的工具（按 `node_id` 经 WebSocket 路由）。
+MCP 暴露 `agentdock_context`（及节点上报的 `workspace_context`）以及所有已连接节点上报的工具（按 `node_id` 经 WebSocket 路由）。
 
 ## 与 Go 原版的差异（已知取舍）
 
 - **密码哈希**：使用 PBKDF2-SHA256（100k 轮，workerd 上限）替代 argon2id；哈希串内保留算法标识便于后续平滑迁移。
-- **存储**：全部落在 Durable Object SQLite（无本地文件系统或 R2；持久化向量重建接口明确返回 `501`）。
-- **私密笔记加密**：基于 `NEXUS_MASTER_SECRET` 派生的 WebCrypto `AES-GCM-256`，替代 `age`/X25519 `.keys` 文件。
+- **存储**：全部落在 Durable Object SQLite（无本地文件系统或 R2）；embedding/向量搜索已于 2026-12-10 移除。
 - **Artifact 下载**：支持签名 URL、分块读取与 SHA-256 校验；受 Workers 128 MiB isolate 内存限制，单次下载缓冲上限为 64 MiB。
 - **MCP 传输**：无状态 HTTP POST JSON（`GET /mcp` 返回 `405`）；`ui://agentdock/*` 采用轻量兼容渲染器。
 - **OAuth 2.0**：完整支持 DCR、PKCE S256、Refresh Token 轮换与重放检测。
+
+> 2026-12-11：recall / workflow 模板 / private notes 已整栈砍除（工具、存储、HTTP 路由、网页三页）；`agentdock_context.shared.rules` 现为空。

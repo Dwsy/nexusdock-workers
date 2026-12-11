@@ -210,10 +210,6 @@ CREATE TABLE IF NOT EXISTS mcp_settings (
 );
 CREATE TABLE IF NOT EXISTS runtime_ai_settings (
   singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
-  embedding_enabled INTEGER NOT NULL CHECK (embedding_enabled IN (0,1)),
-  embedding_endpoint TEXT NOT NULL,
-  embedding_model TEXT NOT NULL,
-  embedding_timeout_seconds INTEGER NOT NULL CHECK (embedding_timeout_seconds BETWEEN 1 AND 300),
   stage3_enabled INTEGER NOT NULL CHECK (stage3_enabled IN (0,1)),
   stage3_endpoint TEXT NOT NULL,
   stage3_model TEXT NOT NULL,
@@ -222,7 +218,7 @@ CREATE TABLE IF NOT EXISTS runtime_ai_settings (
   updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS runtime_ai_setting_secrets (
-  name TEXT PRIMARY KEY CHECK (name IN ('embedding_api_key','stage3_api_key')),
+  name TEXT PRIMARY KEY CHECK (name IN ('stage3_api_key')),
   ciphertext BLOB NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -253,6 +249,20 @@ CREATE TABLE IF NOT EXISTS ops_errors (
   message TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_ops_errors_at ON ops_errors(at DESC);
+
+CREATE TABLE IF NOT EXISTS trace_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at TEXT NOT NULL,
+  traceparent TEXT NOT NULL DEFAULT '',
+  tool TEXT NOT NULL DEFAULT '',
+  node_id TEXT NOT NULL DEFAULT '',
+  node_name TEXT NOT NULL DEFAULT '',
+  client TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL CHECK (status IN ('success','error')),
+  duration_ms INTEGER,
+  message TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_trace_events_at ON trace_events(at DESC);
 `;
 
 export function splitStatements(sql: string): string[] {

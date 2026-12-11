@@ -1,6 +1,8 @@
 # 交接：NexusDock Workers 前端重写
 
 > 状态更新（2026-11-30）：React/Vite 前端已落在 `web/`，`public/index.html` 已切到新指纹资源，旧 Go 前端与独立 OAuth Web Component 已删除。当前实现边界见第 6 节；测试、类型检查和部署验证状态以实际运行记录为准。
+>
+> 状态更新（2026-12-10）：Embedding/向量搜索 UI 与端点已移除（含 `/v1/embeddings/reindex`、`/v1/settings/ai/test/embedding`）；下文相关描述为历史记录。
 
 你是接手的资深前端工程师。任务是在**本仓库内**重写 `nexusdock-workers` 的 Web 控制台。
 
@@ -390,3 +392,5 @@ npx vitest run --reporter=dot
 ## 8. 一句话总结给接手的人
 
 > `public/` 里那 449 KB 是 Go 版前端，**别改它，删掉它**。接口以 `src/routes/` 为准，页面清单以产物里的文案为准，视觉按中性高密度 + 局部玻璃来。每一步都要能 `npm run typecheck && npx vitest run` 全绿。
+
+> 2026-12-11：recall / workflow 模板 / private notes 已整栈砍除（工具、存储、HTTP 路由、网页三页）；`agentdock_context.shared.rules` 现为空。

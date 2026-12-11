@@ -692,7 +692,7 @@ func TestMCPEndpointsAuthAndErrorHandling(t *testing.T) {
 		case "tools/list":
 			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":3,"result":{"tools":[
 				{"name":"bash","description":"Run shell","nodeTool":true,"inputSchema":{"type":"object","properties":{"node_id":{"type":"string","enum":["node_a","node_b"]},"cmd":{"type":"string"}}}},
-				{"name":"recall_search","description":"Search recall","inputSchema":{"type":"object","properties":{"query":{"type":"string"}}}}
+				{"name":"nexus_search","description":"Search nexus","inputSchema":{"type":"object","properties":{"query":{"type":"string"}}}}
 			]}}`))
 
 		case "tools/call":
@@ -751,14 +751,14 @@ func TestMCPEndpointsAuthAndErrorHandling(t *testing.T) {
 		t.Error("ToolRequiresNodeID(bash) = false, want true")
 	}
 	if ToolRequiresNodeID(tools[1]) {
-		t.Error("ToolRequiresNodeID(recall_search) = true, want false")
+		t.Error("ToolRequiresNodeID(nexus_search) = true, want false")
 	}
 	providers := ToolProviderNodes(tools[0])
 	if len(providers) != 2 || providers[0] != "node_a" || providers[1] != "node_b" {
 		t.Errorf("ToolProviderNodes(bash) = %v, want [node_a node_b]", providers)
 	}
 	if got := ToolProviderNodes(tools[1]); got != nil {
-		t.Errorf("ToolProviderNodes(recall_search) = %v, want nil", got)
+		t.Errorf("ToolProviderNodes(nexus_search) = %v, want nil", got)
 	}
 
 	// tools/call success on pinned node endpoint

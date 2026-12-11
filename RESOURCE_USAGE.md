@@ -14,7 +14,6 @@
 
 ## 二、当前代码的实际消耗点（取证：源码路径统计 + 本地 DO 实测）
 
-代码写入点统计：`ControlDO` 50 处 INSERT/UPDATE/DELETE，`RecallDO` 10 处，`storage.*` 调用 23 处。
 
 **最大的持续消耗是节点心跳**（不是存取量）：
 
@@ -33,7 +32,6 @@
 
 **结论：默认模式下仅 11 个常驻节点就会吃光 Free 的 rows written 额度；节省模式降 90%，可支撑约 115 个节点。** 这是一次性登录/配对操作之外的主要持续开销。
 
-**存储量实测**（`test/usage.test.ts`，真实 DO SQLite 灌数据测量）：1KB Recall 记录实测 1072 字节/条（含 frontmatter+path，膨胀约 5%）。5GB 额度下约可存 500 万条 1KB 记录——存储不是瓶颈，**rows written 才是**。
 
 ## 三、节省模式实现
 
@@ -56,15 +54,14 @@ ECONOMY_AUDIT = "off"       # 关闭审计写入
 ## 四、还能进一步省的地方（按需）
 
 1. `ECONOMY_ALARM_WINDOW_MS` 调到 600000 → alarm 写降到 144/天/节点（离线判定延迟最多 10 分钟，需权衡）。
-2. Recall 写入若频繁，可对同 path 的连续写做合并（当前每次写 = 1 row）。
 3. 若节点数真要上百，考虑按 nodeID 分布到多个 DO 已天然做到（每节点一个 NodeDO），瓶颈是 ControlDO 的集中 touch 写——可把 last_seen 移到各 NodeDO 自己的存储，进一步去中心化。
 
 ## 五、验证
 
 ```bash
-npx vitest run test/economy.test.ts test/usage.test.ts
 npm run verify:phases   # 9/9 阶段仍全绿（节省模式是叠加优化，不破坏原功能）
 ```
 
 `test/economy.test.ts`（4）：默认/节省估算数字、env 解析、usage 端点。
-`test/usage.test.ts`（1）：真实 DO 灌 100 条 1KB 记录测得 1072 字节/条。
+
+> 2026-12-11：recall / workflow 模板 / private notes 已整栈砍除（工具、存储、HTTP 路由、网页三页）；`agentdock_context.shared.rules` 现为空。

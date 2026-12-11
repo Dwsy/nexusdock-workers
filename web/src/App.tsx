@@ -5,29 +5,25 @@ import { currentReturnTo, DEFAULT_RETURN_TO } from "./auth-return";
 import { Shell, type RouteKey } from "./components/Shell";
 import { LoadingState } from "./components/StateViews";
 import { ChangePasswordPage } from "./pages/ChangePasswordPage";
+import { ConnectPage } from "./pages/ConnectPage";
 import { DiagnosticsPage } from "./pages/DiagnosticsPage";
-import { EvolutionPage } from "./pages/EvolutionPage";
 import { LoginPage } from "./pages/LoginPage";
 import { McpPage } from "./pages/McpPage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { PluginsPage } from "./pages/PluginsPage";
-import { RecallPage } from "./pages/RecallPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { SkillsPage } from "./pages/SkillsPage";
 import { TasksPage } from "./pages/TasksPage";
 import { ToolsPage } from "./pages/ToolsPage";
-import { WorkflowPage } from "./pages/WorkflowPage";
 
 const VALID_ROUTES = new Set<RouteKey>([
   "overview",
-  "recall",
-  "workflow",
   "tasks",
   "skills",
   "plugins",
   "mcp",
+  "connect",
   "diagnostics",
-  "evolution",
   "tools",
   "settings",
 ]);
@@ -208,14 +204,12 @@ export function App() {
       onChangePassword={() => navigate("change-password")}
     >
       {activeRoute === "overview" && <OverviewPage nodes={nodes} selectedNodeId={selectedNodeId} />}
-      {activeRoute === "recall" && <RecallPage />}
-      {activeRoute === "workflow" && <WorkflowPage />}
       {activeRoute === "tasks" && <TasksPage node={selectedNode} />}
       {activeRoute === "skills" && <SkillsPage node={selectedNode} />}
       {activeRoute === "plugins" && <PluginsPage node={selectedNode} />}
       {activeRoute === "mcp" && <McpPage node={selectedNode} />}
+      {activeRoute === "connect" && <ConnectPage onNavigate={(next) => navigate(next)} />}
       {activeRoute === "diagnostics" && <DiagnosticsPage node={selectedNode} />}
-      {activeRoute === "evolution" && <EvolutionPage />}
       {activeRoute === "tools" && <ToolsPage />}
       {activeRoute === "settings" && (
         <SettingsPage

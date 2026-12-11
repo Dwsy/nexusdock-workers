@@ -2,6 +2,8 @@
 
 本文件把"渐进式完成功能的重写版本"逐阶段落到**源码文件 + 核心实现 + 测试 + 验证命令**，每一项都可在仓库里直接核对，不依赖口头描述。
 
+> 状态更新（2026-12-10）：P8 中的 Embedding/向量/语义搜索部分已移除，仅保留 Stage3 连通探测。下文 P8 明细为历史记录。
+
 原版：`github.com/uvwt/nexusdock`（Go 单体，20 张 SQLite 表，`http.Hijack()` + gorilla/websocket，文件系统存储）。
 重写：`TypeScript on Cloudflare Workers`，4022 行源码，16 个测试文件 76 用例。
 
@@ -15,7 +17,6 @@ P0 能响应健康
    └ P2 节点能连上     ← 依赖 P1 的管理会话创建配对码
      └ P3 能转发一次 RPC ← 依赖 P2 的连接
        └ P4 MCP 客户端能调用 ← 依赖 P3 的节点工具路由
-         └ P5 Recall/Workflow 可存取 ← 依赖 P1 认证
            └ P6 下载/加密
              └ P7 页面可开
                └ P8 语义搜索（可失败降级）
@@ -30,7 +31,6 @@ P0 能响应健康
 ```ts
 export { ControlDO } from "./do/ControlDO";
 export { NodeDO } from "./do/NodeDO";
-export { RecallDO } from "./do/RecallDO";
 export default {
   async fetch(request: Request, env: any, ctx: ExecutionContext): Promise<Response> {
     return handleRequest(request, env, ctx);
@@ -113,25 +113,7 @@ case "tools/call": {
 **测试**：`test/mcp.test.ts`（9，initialize/tools/list/call/自有工具/节点工具路由/认证） + `test/oauth.test.ts`（4，DCR→authorize→token→MCP→refresh rotation→replay 检测）。
 **验证**：`npx vitest run test/mcp.test.ts test/oauth.test.ts`
 
-## P5 Recall / Workflow / 私密笔记
-**实现**：`src/lib/recall-schema.ts`、`src/lib/frontmatter.ts`、`src/do/RecallDO.ts`、`src/routes/recall-http.ts`。
-**Go→Workers 映射**：文件系统（`/recall` + frontmatter md）→ RecallDO SQLite 表；字段加权评分/路径白名单/context-index 配额/卡片/workflow 不可变版本全保留；age 加密另见 P6。
-**关键实现**（`src/do/RecallDO.ts`）：
-```ts
-for (const term of terms) {
-  if (filename.toLowerCase().includes(term)) score += 8;
-  if (fmText.toLowerCase().includes(term))    score += 7;
-  if (title.toLowerCase().includes(term))     score += 6;
-  if (row.path.toLowerCase().includes(term))  score += 5;
-  score += lowerBody.split(term).length - 1;
-}
-if (lowerBody.includes(query.toLowerCase())) score += 20;
-```
-**测试**：`test/recall.test.ts`（6，写入/读取/搜索评分/路径拒绝/workflow 发布匹配退役/私密笔记元数据隔离）。
-**验证**：`npx vitest run test/recall.test.ts`
-
 ## P6 Artifact 签名下载 + 加密备份
-**实现**：`ControlDO.artifactSignature/verifyArtifactSignature`、`src/routes/artifacts.ts`、`src/lib/crypto.ts` 的 `deriveKey/encryptBackup/decryptBackup`、`RecallDO.privateNoteWrite/privateNoteBackupStatus`。
 **Go→Workers 映射**：文件签名密钥 → masterSecret + HMAC；age/X25519 → HKDF + AES-GCM（WebCrypto）；分块代理下载 + 每块 offset/size 校验 + 最终 SHA 校验保留。
 **关键实现**（`src/routes/artifacts.ts`）：
 ```ts
@@ -201,3 +183,5 @@ typecheck: PASS
 - 无 R2：内容存 DO SQLite，超大向量 blob 场景可加 R2。
 - Stage3 后台进化 worker 未实现（最外层可选增强），AI 设置与 embedding 已就位。
 - 密码 Argon2id→PBKDF2、加密 age→AES-GCM：Workers 无对应原生库，已在 hash/密文格式里标注算法便于迁移。
+
+> 2026-12-11：recall / workflow 模板 / private notes 已整栈砍除（工具、存储、HTTP 路由、网页三页）；`agentdock_context.shared.rules` 现为空。

@@ -17,15 +17,8 @@ import {
 const BASE = "https://example.com";
 const USER = "admin";
 const PASS = "a-very-strong-password-2026";
-const CANONICAL = [
-  "agentdock_context",
-  "recall_search",
-  "recall_read",
-  "recall_write",
-  "recall_maintain",
-  "private_note_manage",
-  "workflow_template_manage",
-];
+const CANONICAL = ["agentdock_context"];
+const KNOWN = ["agentdock_context", "workspace_context"];
 
 function ctx(): ExecutionContext {
   return {} as ExecutionContext;
@@ -126,43 +119,43 @@ describe("tool policy state", () => {
   it("starts on the default profile with everything enabled", () => {
     const state = defaultToolProfileState();
     expect(state.active_profile).toBe(DEFAULT_TOOL_PROFILE);
-    expect(isToolEnabled(state, "recall_write")).toBe(true);
+    expect(isToolEnabled(state, "workspace_context")).toBe(true);
   });
 
   it("leaving the default profile materialises the registry as an allow-list", () => {
     const state = defaultToolProfileState();
-    const applied = applyToolProfileAction(state, { action: "toggle", name: "recall_write", enabled: false }, CANONICAL);
+    const applied = applyToolProfileAction(state, { action: "toggle", name: "workspace_context", enabled: false }, KNOWN);
     expect(applied.ok).toBe(true);
     if (!applied.ok) return;
     expect(applied.changed).toBe(true);
     expect(applied.state.active_profile).toBe("");
-    expect(applied.state.selected).toEqual(CANONICAL.filter((n) => n !== "recall_write"));
-    expect(isToolEnabled(applied.state, "recall_write")).toBe(false);
-    expect(isToolEnabled(applied.state, "recall_search")).toBe(true);
+    expect(applied.state.selected).toEqual(KNOWN.filter((n) => n !== "workspace_context"));
+    expect(isToolEnabled(applied.state, "workspace_context")).toBe(false);
+    expect(isToolEnabled(applied.state, "agentdock_context")).toBe(true);
   });
 
   it("toggling back on adds the tool to the allow-list", () => {
     const off = applyToolProfileAction(
       defaultToolProfileState(),
-      { action: "toggle", name: "recall_write", enabled: false },
-      CANONICAL,
+      { action: "toggle", name: "workspace_context", enabled: false },
+      KNOWN,
     );
     expect(off.ok).toBe(true);
     if (!off.ok) return;
-    const on = applyToolProfileAction(off.state, { action: "toggle", name: "recall_write", enabled: true }, CANONICAL);
+    const on = applyToolProfileAction(off.state, { action: "toggle", name: "workspace_context", enabled: true }, KNOWN);
     expect(on.ok).toBe(true);
     if (!on.ok) return;
-    expect(on.state.selected).toContain("recall_write");
-    expect(on.state.selected).toHaveLength(CANONICAL.length);
+    expect(on.state.selected).toContain("workspace_context");
+    expect(on.state.selected).toHaveLength(KNOWN.length);
   });
 
   it("keeps dormant names — a tool whose node is offline stays selected", () => {
     const state: ToolProfileState = {
       active_profile: "",
-      selected: ["offline_node_tool", "recall_search"],
+      selected: ["offline_node_tool", "agentdock_context"],
       profiles: {},
     };
-    const applied = applyToolProfileAction(state, { action: "toggle", name: "recall_search", enabled: false }, CANONICAL);
+    const applied = applyToolProfileAction(state, { action: "toggle", name: "agentdock_context", enabled: false }, KNOWN);
     expect(applied.ok).toBe(true);
     if (!applied.ok) return;
     expect(applied.state.selected).toEqual(["offline_node_tool"]);
@@ -171,45 +164,45 @@ describe("tool policy state", () => {
   it("saves a profile from the current combination and activates it", () => {
     const off = applyToolProfileAction(
       defaultToolProfileState(),
-      { action: "toggle", name: "recall_write", enabled: false },
-      CANONICAL,
+      { action: "toggle", name: "workspace_context", enabled: false },
+      KNOWN,
     );
     expect(off.ok).toBe(true);
     if (!off.ok) return;
-    const saved = applyToolProfileAction(off.state, { action: "save", name: "readonly" }, CANONICAL);
+    const saved = applyToolProfileAction(off.state, { action: "save", name: "readonly" }, KNOWN);
     expect(saved.ok).toBe(true);
     if (!saved.ok) return;
     expect(saved.state.active_profile).toBe("readonly");
     expect(saved.state.profiles.readonly).toEqual(off.state.selected);
 
     // Saving the same name again needs an explicit replace.
-    const again = applyToolProfileAction(saved.state, { action: "save", name: "readonly" }, CANONICAL);
+    const again = applyToolProfileAction(saved.state, { action: "save", name: "readonly" }, KNOWN);
     expect(again.ok).toBe(false);
     if (again.ok) return;
     expect(again.error.code).toBe("TOOL_PROFILE_EXISTS");
-    const replaced = applyToolProfileAction(saved.state, { action: "save", name: "readonly", replace: true }, CANONICAL);
+    const replaced = applyToolProfileAction(saved.state, { action: "save", name: "readonly", replace: true }, KNOWN);
     expect(replaced.ok).toBe(true);
 
     // Activating default restores the registry selection.
-    const activated = applyToolProfileAction(saved.state, { action: "activate", name: DEFAULT_TOOL_PROFILE }, CANONICAL);
+    const activated = applyToolProfileAction(saved.state, { action: "activate", name: DEFAULT_TOOL_PROFILE }, KNOWN);
     expect(activated.ok).toBe(true);
     if (!activated.ok) return;
     expect(activated.state.active_profile).toBe(DEFAULT_TOOL_PROFILE);
     expect(activated.state.selected).toEqual([]);
-    expect(isToolEnabled(activated.state, "recall_write")).toBe(true);
+    expect(isToolEnabled(activated.state, "workspace_context")).toBe(true);
   });
 
   it("rejects unknown actions, unknown tools and reserved profile names", () => {
     const state = defaultToolProfileState();
-    const unknownTool = applyToolProfileAction(state, { action: "toggle", name: "nope", enabled: false }, CANONICAL);
+    const unknownTool = applyToolProfileAction(state, { action: "toggle", name: "nope", enabled: false }, KNOWN);
     expect(unknownTool.ok).toBe(false);
     if (!unknownTool.ok) expect(unknownTool.error.code).toBe("TOOL_NOT_FOUND");
 
-    const reserved = applyToolProfileAction(state, { action: "save", name: "default" }, CANONICAL);
+    const reserved = applyToolProfileAction(state, { action: "save", name: "default" }, KNOWN);
     expect(reserved.ok).toBe(false);
     if (!reserved.ok) expect(reserved.error.code).toBe("TOOL_PROFILE_RESERVED");
 
-    const missing = applyToolProfileAction(state, { action: "activate", name: "ghost" }, CANONICAL);
+    const missing = applyToolProfileAction(state, { action: "activate", name: "ghost" }, KNOWN);
     expect(missing.ok).toBe(false);
     if (!missing.ok) expect(missing.error.code).toBe("TOOL_PROFILE_NOT_FOUND");
   });
@@ -254,14 +247,14 @@ describe("MCP tool policy enforcement", () => {
 
   const strict: ToolProfileState = {
     active_profile: "",
-    selected: ["recall_search"],
+    selected: ["agentdock_context"],
     profiles: {},
   };
 
   it("hides disabled tools from tools/list", async () => {
     const res = await rpc("tools/list", {}, strict);
     const names = (res.result.tools as { name: string }[]).map((t) => t.name);
-    expect(names).toEqual(["recall_search"]);
+    expect(names).toEqual(["agentdock_context"]);
   });
 
   it("lists every tool when the default profile is active", async () => {
@@ -271,7 +264,7 @@ describe("MCP tool policy enforcement", () => {
   });
 
   it("rejects a call to a disabled tool", async () => {
-    const res = await rpc("tools/call", { name: "recall_write", arguments: {} }, strict);
+    const res = await rpc("tools/call", { name: "workspace_context", arguments: {} }, strict);
     expect(res.result.isError).toBe(true);
     expect(res.result.content[0].text).toContain("disabled by the Nexus tool policy");
   });
@@ -287,7 +280,7 @@ describe("tool policy admin API", () => {
     const res = await call("/v1/settings/tools", {
       method: "POST",
       headers: { Cookie: adminCookie, "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "toggle", name: "recall_write", enabled: false }),
+      body: JSON.stringify({ action: "toggle", name: "agentdock_context", enabled: false }),
     });
     expect(res.status).toBe(403);
   });
@@ -312,21 +305,21 @@ describe("tool policy admin API", () => {
 
   it("toggles a tool off and back on", async () => {
     try {
-      const off = await policyAction({ action: "toggle", name: "recall_write", enabled: false });
+      const off = await policyAction({ action: "toggle", name: "agentdock_context", enabled: false });
       expect(off.status).toBe(200);
       const offView = (await off.json()) as { active_profile: string; tools: { name: string; enabled: boolean }[] };
       expect(offView.active_profile).toBe("");
-      expect(offView.tools.find((t) => t.name === "recall_write")!.enabled).toBe(false);
+      expect(offView.tools.find((t) => t.name === "agentdock_context")!.enabled).toBe(false);
 
       // The change is persisted, not just echoed back.
       const again = await call("/v1/settings/tools", { headers: { Cookie: adminCookie } });
       const againView = (await again.json()) as { tools: { name: string; enabled: boolean }[] };
-      expect(againView.tools.find((t) => t.name === "recall_write")!.enabled).toBe(false);
+      expect(againView.tools.find((t) => t.name === "agentdock_context")!.enabled).toBe(false);
     } finally {
-      const on = await policyAction({ action: "toggle", name: "recall_write", enabled: true });
+      const on = await policyAction({ action: "toggle", name: "agentdock_context", enabled: true });
       expect(on.status).toBe(200);
       const onView = (await on.json()) as { tools: { name: string; enabled: boolean }[] };
-      expect(onView.tools.find((t) => t.name === "recall_write")!.enabled).toBe(true);
+      expect(onView.tools.find((t) => t.name === "agentdock_context")!.enabled).toBe(true);
       // Editing a tool drops the saved profile, so hand the default back.
       await policyAction({ action: "activate", name: "default" });
     }
@@ -337,7 +330,7 @@ describe("tool policy admin API", () => {
     expect(bad.status).toBe(400);
     const reserved = await policyAction({ action: "save", name: "default" });
     expect(reserved.status).toBe(400);
-    const missingFlag = await policyAction({ action: "toggle", name: "recall_write" });
+    const missingFlag = await policyAction({ action: "toggle", name: "agentdock_context" });
     expect(missingFlag.status).toBe(400);
   });
 

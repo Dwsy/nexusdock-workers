@@ -16,8 +16,6 @@ import { handleMcpOAuthCallback } from "./oauth-callback";
 import { handleOAuthRoute } from "./oauth";
 import { handleArtifactSign, handleArtifactDownload } from "./artifacts";
 import { handleAiRoute } from "./ai";
-import { handleEvolutionRoute } from "./evolution";
-import { handleRecallRoute } from "./recall-http";
 import { handleRuntimeRoute } from "./runtime";
 import { handleToolsRoute, TOOLS_PATH } from "./tools";
 import { handleNodeSettingsRoute, NODE_SETTINGS_PATH } from "./node-settings";
@@ -52,6 +50,23 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
       await requireFullSession(request, control);
       const ops = await control.opsReport() as Record<string, unknown>;
       return withHeaders(json({ ok: true, ...ops }), requestId);
+    }
+    if (path === "/v1/system/traces" && method === "GET") {
+      await requireFullSession(request, control);
+      const rawLimit = Number(url.searchParams.get("limit") ?? "");
+      const report = await control.tracesReport(
+        Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : undefined,
+      ) as { items: unknown[]; note?: string };
+      return withHeaders(json({ ok: true, items: report.items, note: report.note }), requestId, "no-store");
+    }
+
+    if (path === "/v1/system/diagnostic" && method === "GET") {
+      await requireFullSession(request, control);
+      const rawLimit = Number(url.searchParams.get("limit") ?? "");
+      const report = await control.diagnosticReport({
+        tracesLimit: Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : undefined,
+      });
+      return withHeaders(json(report), requestId, "no-store");
     }
 
     // ---- P4: MCP Streamable HTTP + discovery --------------------------------
@@ -328,25 +343,12 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
         decodeURIComponent(artifactMatch[1]), decodeURIComponent(artifactMatch[2]), decodeURIComponent(artifactMatch[3])), requestId);
     }
 
-    // P5: shared data plane — Recall / Workflow / private notes / lifecycle.
-    // P8: AI settings + embedding status.
-    if (path === "/v1/settings/ai" || path === "/v1/settings/ai/test/embedding" || path === "/v1/settings/ai/test/stage3"
-      || path === "/v1/embeddings/status" || path === "/v1/embeddings/search" || path === "/v1/embeddings/reindex") {
+    // P8: AI settings + Stage3 connection test.
+    if (path === "/v1/settings/ai" || path === "/v1/settings/ai/test/stage3") {
       const handled = await handleAiRoute(request, control, path);
       if (handled) return withHeaders(handled, requestId);
     }
 
-    // Admin: evolution lifecycle browser (read-only record list/detail).
-    if (path.startsWith("/v1/evolution/lifecycle")) {
-      const handled = await handleEvolutionRoute(request, env, control, path);
-      if (handled) return withHeaders(handled, requestId);
-    }
-
-    if (path.startsWith("/v1/recall") || path.startsWith("/v1/workflow-templates") ||
-        path.startsWith("/v1/private-notes") || path.startsWith("/internal/recall/")) {
-      const handled = await handleRecallRoute(request, env, control, path);
-      if (handled) return withHeaders(handled, requestId);
-    }
 
     // Admin: runtime proxy -> node (tasks/skills/mcp/overview/diagnostics/evolve).
     if (path.startsWith("/v1/runtime/nodes/")) {
@@ -357,10 +359,6 @@ export async function handleRequest(request: Request, env: Env, ctx: ExecutionCo
     // ---- Phase stub probes ---------------------------------------------------
     if (path === "/__probe/node" && method === "GET") {
       const stub = env.NODE.get(env.NODE.newUniqueId());
-      return withHeaders(json(await stub.ping()), requestId);
-    }
-    if (path === "/__probe/recall" && method === "GET") {
-      const stub = env.RECALL.get(env.RECALL.idFromName("global"));
       return withHeaders(json(await stub.ping()), requestId);
     }
     if (path === "/__probe/control" && method === "GET") {

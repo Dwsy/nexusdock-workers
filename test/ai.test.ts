@@ -37,50 +37,33 @@ it("AI settings GET returns safe defaults without secrets", async () => {
   const res = await call("/v1/settings/ai", { headers: { Cookie: cookie } });
   expect(res.status).toBe(200);
   const body = await res.json() as any;
-  expect(body.embedding.enabled).toBe(false);
-  expect(body.embedding.has_key).toBe(false);
-  expect(body.embedding).not.toHaveProperty("key_ciphertext");
+  expect(body).not.toHaveProperty("embedding");
+  expect(body.stage3.enabled).toBe(false);
+  expect(body.stage3.has_key).toBe(false);
+  expect(body.stage3).not.toHaveProperty("key_ciphertext");
 });
 
 it("AI settings PUT encrypts key and never echoes ciphertext", async () => {
   const res = await call("/v1/settings/ai", {
     method: "PUT", headers: hdrs(),
-    body: JSON.stringify({ embedding: { enabled: true, model: "text-embedding-3-small", api_key: { action: "replace", value: "sk-secret-key-12345" } } }),
+    body: JSON.stringify({ stage3: { enabled: true, model: "gpt-test", api_key: { action: "replace", value: "sk-secret-key-12345" } } }),
   });
   expect(res.status).toBe(200);
   const get = await (await call("/v1/settings/ai", { headers: { Cookie: cookie } })).json() as any;
-  expect(get.embedding.enabled).toBe(true);
-  expect(get.embedding.has_key).toBe(true);
+  expect(get).not.toHaveProperty("embedding");
+  expect(get.stage3.enabled).toBe(true);
+  expect(get.stage3.has_key).toBe(true);
   expect(JSON.stringify(get)).not.toContain("sk-secret-key-12345");
   expect(JSON.stringify(get)).not.toContain("key_ciphertext");
 });
 
-it("embedding status reports external mode when configured", async () => {
-  const res = await call("/v1/embeddings/status", { headers: { Cookie: cookie } });
-  const body = await res.json() as any;
-  expect(body.enabled).toBe(true);
-  expect(body.model).toBe("text-embedding-3-small");
-});
-
-it("semantic search degrades gracefully with local fallback", async () => {
-  // Seed a recall entry.
-  await call("/v1/recall", {
-    method: "POST", headers: hdrs(),
-    body: JSON.stringify({ path: "recall/docs/inbox/semantic.md", content: "---\ntitle: Kubernetes notes\n---\ncontainer orchestration kubernetes pods", overwrite: true, confirmed: true }),
-  });
-  // Disable external endpoint so it uses local fallback (no network in tests).
-  await call("/v1/settings/ai", {
-    method: "PUT", headers: hdrs(),
-    body: JSON.stringify({ embedding: { endpoint: "" } }),
-  });
-  const res = await call("/v1/recall/search", {
-    method: "POST", headers: hdrs(),
-    body: JSON.stringify({ query: "kubernetes pods", semantic: true, max_results: 10 }),
-  });
+it("Stage3 connection test reports unconfigured model without failing the request", async () => {
+  const res = await call("/v1/settings/ai/test/stage3", { method: "POST", headers: hdrs(), body: "{}" });
   expect(res.status).toBe(200);
   const body = await res.json() as any;
-  expect(body.mode).toBe("hybrid-local");
-  expect(Array.isArray(body.results)).toBe(true);
+  expect(body.target).toBe("stage3");
+  expect(body.ok).toBe(false);
+  expect(typeof body.message).toBe("string");
 });
 
 it("AI settings require full admin session", async () => {

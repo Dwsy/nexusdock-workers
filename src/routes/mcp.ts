@@ -20,7 +20,6 @@ import {
   MCP_APP_MIMETYPE,
   TOOL,
   TOOL_PRESENTATIONS,
-  UI_URI,
   annotationContract,
   inputSchema,
   nodeWorkspaceContextInputSchema,
@@ -31,27 +30,10 @@ import {
   type CanonicalToolName,
 } from "../lib/mcp-contract";
 import { NEXUS_OWNED_APPS, mcpAppResourceName, nexusOwnedApp, renderApp, resourceMeta } from "../lib/mcp-apps";
-import { applyMarkdownPatch, unifiedDiff, updateMarkdownFacts } from "../lib/markdown-edit";
-import { buildFrontmatter } from "../lib/frontmatter";
-import { isAllowedRecallPath } from "../lib/recall-schema";
-import { embedTexts } from "../lib/embedding";
 import { loadIconSvg, serverInfoIcons } from "../lib/icons";
 
-/**
- * Rules shared by every AgentDock node. Ported from
- * `nexusSharedAgentDockRules`; node-local rules with the same text are stripped
- * from the per-node section so the model does not see them twice.
- */
-const SHARED_RULES = [
-  "涉及多步骤开发、部署、排障、迁移、Docker、VPS 或 Git 提交推送时，先 workflow_template_manage match；无合适模板时创建普通可恢复任务。",
-  "当多个工作流模板同时适合当前任务时，调用 workflow_template_manage get_many 读取详情；模型必须结合用户目标裁剪、去重、排序并生成最终 steps 和 completion_conditions，再用 source_template_ids 创建任务，服务端不会自动拼接模板。",
-  "普通项目记忆走 recall_*；private_note_manage 只在用户明确要求私密笔记，或内容明显包含 secret、凭据、个人敏感信息时使用。私密检索只返回名称、简介、标签、分类和路径等元数据；正文必须显式 read，密文备份由 NexusDock 以 AES-GCM 保存。",
-  "记忆启动索引只提供紧凑背景与资料入口；索引已给出具体 path 时优先 recall_read 该条目，只有索引未覆盖且任务依赖具体历史事实时才 recall_search，索引信息已足够时不要机械检索。",
-];
+const SHARED_RULES: string[] = [];
 
-const RECALL_STORE = "NexusDock Recall";
-const RECALL_MAX_BYTES = 512 * 1024;
-const DEFAULT_DIFF_MAX_BYTES = 60_000;
 
 const MANUAL_TOOL_NAMES = new Set(["llm_wait", "llm_submit"]);
 const MANUAL_MCP_INSTRUCTIONS =
@@ -341,6 +323,13 @@ function withOptionalNodeId(schema: Record<string, unknown>, defaultId: string):
   return { ...schema, properties, required };
 }
 
+/** 与 ControlDO.parseTraceId 同口径：traceparent -> trace-id 段（小写）。 */
+function parseTraceIdForTrace(traceparent: string): string {
+  const parts = traceparent.trim().split("-");
+  const candidate = parts.length >= 2 ? parts[1] : parts[0] ?? "";
+  return /^[0-9a-f]{32}$/i.test(candidate) ? candidate.toLowerCase() : candidate.slice(0, 32);
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -355,19 +344,46 @@ async function callTool(
   const name = params.name as string;
   const args = (params.arguments ?? {}) as Record<string, unknown>;
   if (!name) return fail(id, RPC_ERRORS.INVALID_PARAMS, "tool name required");
+  const startedAt = Date.now();
+  // tools/call 成功/失败各记一条有界 trace（economy 开且 audit 关时 DO 侧跳过）。
+  // trace 写入自身失败绝不能影响工具结果。
+  const trace = async (
+    status: "success" | "error",
+    nodeId = "",
+    nodeName = "",
+    message?: string,
+  ) => {
+    try {
+      await ctx.control.recordTrace({
+        traceparent: ctx.traceparent ?? "",
+        tool: name,
+        nodeId,
+        nodeName,
+        client: ctx.forwardHeaders?.["user-agent"] ?? "",
+        status,
+        durationMs: Date.now() - startedAt,
+        message,
+      });
+    } catch { /* telemetry must never break the call */ }
+  };
 
   // The policy gates the call as well as the listing: a client that cached the
   // tool list before the tool was disabled must not be able to reach it.
   const policy = await toolPolicy(ctx);
   if (!isToolEnabled(policy, name)) {
-    return ok(id, toolErrorResult(`Tool "${name}" is disabled by the Nexus tool policy.`));
+    const message = `Tool "${name}" is disabled by the Nexus tool policy.`;
+    await trace("error", "", "", message);
+    return ok(id, toolErrorResult(message));
   }
 
   const tool = nexusToolDefinitions(ctx.appsEnabled).find((t) => t.name === name);
   if (tool?.handler) {
     try {
-      return ok(id, await tool.handler(args, ctx));
+      const result = await tool.handler(args, ctx);
+      await trace(result?.isError ? "error" : "success");
+      return ok(id, result);
     } catch (err) {
+      await trace("error", "", "", describeToolError(err));
       return ok(id, toolErrorResult(describeToolError(err)));
     }
   }
@@ -378,10 +394,17 @@ async function callTool(
   delete cleanArgs.node_id;
   if (!nodeId) {
     const fallback = await resolveDefaultNode(ctx, name);
-    if ("error" in fallback) return ok(id, toolErrorResult(fallback.error));
-    return ok(id, await invokeNodeTool(fallback.nodeId, name, cleanArgs, ctx));
+    if ("error" in fallback) {
+      await trace("error", "", "", fallback.error);
+      return ok(id, toolErrorResult(fallback.error));
+    }
+    const result = await invokeNodeTool(fallback.nodeId, name, cleanArgs, ctx);
+    await trace(result?.isError ? "error" : "success", fallback.nodeId);
+    return ok(id, result);
   }
-  return ok(id, await invokeNodeTool(nodeId, name, cleanArgs, ctx));
+  const result = await invokeNodeTool(nodeId, name, cleanArgs, ctx);
+  await trace(result?.isError ? "error" : "success", nodeId);
+  return ok(id, result);
 }
 
 /**
@@ -524,14 +547,33 @@ async function callManualTool(
 ): Promise<JsonRpcResponse> {
   const name = typeof params.name === "string" ? params.name : "";
   const args = (isPlainObject(params.arguments) ? params.arguments : {}) as Record<string, unknown>;
+  const startedAt = Date.now();
+  // 与 callTool 同口径：manual 桥也记一条有界 trace，失败不影响结果。
+  const trace = async (status: "success" | "error", nodeId = "", message?: string) => {
+    try {
+      await ctx.control.recordTrace({
+        traceparent: ctx.traceparent ?? "",
+        tool: name,
+        nodeId,
+        client: ctx.forwardHeaders?.["user-agent"] ?? "",
+        status,
+        durationMs: Date.now() - startedAt,
+        message,
+      });
+    } catch { /* telemetry must never break the call */ }
+  };
   if (!name || !MANUAL_TOOL_NAMES.has(name)) {
-    return ok(id, toolErrorResult(`Unsupported manual tool "${name}"; only llm_wait and llm_submit are exposed.`));
+    const message = `Unsupported manual tool "${name}"; only llm_wait and llm_submit are exposed.`;
+    await trace("error", "", message);
+    return ok(id, toolErrorResult(message));
   }
   const argNodeId = typeof args.node_id === "string" ? args.node_id.trim() : "";
   if (pinnedNodeId && argNodeId && argNodeId !== pinnedNodeId) {
     const node = await ctx.control.getNode(pinnedNodeId);
     if (!node || (argNodeId !== node.id && argNodeId !== node.public_id)) {
-      return ok(id, toolErrorResult(`Endpoint is pinned to node ${node?.public_id ?? pinnedNodeId}.`));
+      const message = `Endpoint is pinned to node ${node?.public_id ?? pinnedNodeId}.`;
+      await trace("error", pinnedNodeId, message);
+      return ok(id, toolErrorResult(message));
     }
   }
   let targetNodeId = pinnedNodeId || argNodeId;
@@ -542,13 +584,18 @@ async function callManualTool(
       targetNodeId = defaultTarget;
     } else {
       const resolved = await resolveManualProviderNode(ctx.control, name);
-      if ("error" in resolved) return ok(id, toolErrorResult(resolved.error));
+      if ("error" in resolved) {
+        await trace("error", "", resolved.error);
+        return ok(id, toolErrorResult(resolved.error));
+      }
       targetNodeId = resolved.nodeId;
     }
   }
   const cleanArgs = { ...args };
   delete cleanArgs.node_id;
-  return ok(id, await invokeNodeTool(targetNodeId, name, cleanArgs, ctx));
+  const result = await invokeNodeTool(targetNodeId, name, cleanArgs, ctx);
+  await trace(result?.isError ? "error" : "success", targetNodeId);
+  return ok(id, result);
 }
 
 /**
@@ -620,7 +667,20 @@ async function invokeNodeTool(
       traceparent: ctx.traceparent,
       tracestate: ctx.tracestate,
     });
-    return normalizeNodeToolResult(res, node);
+    const normalized = normalizeNodeToolResult(res, node);
+    // node_name 回填到 trace：recordTrace 是「单次写入」语义，node_name 在
+    // 调用点才知道，此处以最新 id 的一行补写 node_name（上限 200 环形，
+    // 多 1 行写入换列完整可接受；失败静默）。
+    try {
+      const traceId = parseTraceIdForTrace(ctx.traceparent ?? "");
+      if (traceId) {
+        await ctx.control.execute(
+          "UPDATE trace_events SET node_name = ? WHERE id = (SELECT MAX(id) FROM trace_events) AND traceparent = ? AND tool = ?",
+          String(node.name ?? "").slice(0, 200), traceId, name,
+        );
+      }
+    } catch { /* telemetry must never break the call */ }
+    return normalized;
   } catch (err) {
     return toolErrorResult(err instanceof Error ? err.message : "node tool call failed");
   }
@@ -665,23 +725,6 @@ async function callNexusTool(name: CanonicalToolName, args: Record<string, unkno
   switch (name) {
     case TOOL.AGENTDOCK_CONTEXT:
       return toolTextResult(await fleetContext(ctx));
-    case TOOL.RECALL_SEARCH:
-      return toolTextResult(await recallSearch(args, ctx));
-    case TOOL.RECALL_READ:
-      return toolTextResult(await recallRead(args, ctx));
-    case TOOL.RECALL_WRITE:
-      return recallWrite(args, ctx);
-    case TOOL.RECALL_MAINTAIN:
-      return toolTextResult(await recallMaintain(args, ctx));
-    case TOOL.PRIVATE_NOTE_MANAGE:
-      return toolTextResult(await privateNoteManage(args, ctx));
-    case TOOL.WORKFLOW_TEMPLATE_MANAGE: {
-      const result = await workflowTemplateManage(args, ctx);
-      if (ctx.appsEnabled && String(args.action ?? "").toLowerCase() === "match") {
-        result._meta = toolUIResourceMeta(UI_URI.WORKFLOW);
-      }
-      return result;
-    }
     default:
       throw new AppError("UNKNOWN_TOOL", `unknown NexusDock tool: ${name}`, 400);
   }
@@ -754,410 +797,21 @@ function localContext(remote: unknown): Record<string, unknown> {
     throw new Error("agentdock_context structuredContent does not match the current contract");
   }
   const warnings = Array.isArray(structured.warnings)
-    ? (structured.warnings as Record<string, unknown>[]).filter((w) => w?.source !== "workflow_templates" && w?.source !== "recall")
+    ? (structured.warnings as Record<string, unknown>[])
     : [];
   return {
     skills,
     dynamic_mcp: dynamicMCP,
-    rules: rules.filter((rule) => !SHARED_RULES.includes(rule.trim())),
+    rules,
     warnings,
   };
 }
 
-async function buildSharedContext(ctx: ToolContext): Promise<Record<string, unknown>> {
-  const shared: Record<string, unknown> = {
-    workflow_templates: [] as { name: string; description: string }[],
-    recall: { enabled: true, items: [] as { name: string; description: string }[] },
+async function buildSharedContext(_ctx: ToolContext): Promise<Record<string, unknown>> {
+  return {
     rules: [...SHARED_RULES],
     warnings: [] as Record<string, unknown>[],
   };
-  const warnings = shared.warnings as Record<string, unknown>[];
-  const recall = recallStub(ctx);
-
-  try {
-    const templates = await recall.workflowList("active") as Record<string, unknown>[];
-    shared.workflow_templates = templates.map((t) => ({ name: String(t.id), description: String(t.id) }));
-  } catch {
-    warnings.push({ source: "workflow_templates", message: "工作流模板索引暂不可用；需要时仍可调用 workflow_template_manage 精确确认。" });
-  }
-  try {
-    shared.recall = { enabled: true, items: await recall.recallIndexItems() };
-  } catch {
-    shared.recall = { enabled: false, items: [] };
-    warnings.push({ source: "recall", message: "NexusDock Recall 存储暂不可用。" });
-  }
-  return shared;
-}
-
-// ---- recall_* --------------------------------------------------------------
-
-function recallStub(ctx: ToolContext): any {
-  return ctx.env.RECALL.get(ctx.env.RECALL.idFromName("global"));
-}
-
-function citationUrl(publicUrl: string, path: string): string {
-  if (!publicUrl) throw new Error("NEXUS_PUBLIC_URL is required to generate recall_search citation URLs");
-  const url = new URL(publicUrl);
-  url.searchParams.set("path", path);
-  url.hash = "recall/library";
-  return url.toString();
-}
-
-async function recallSearch(args: Record<string, unknown>, ctx: ToolContext): Promise<Record<string, unknown>> {
-  const query = String(args.query ?? "").trim();
-  if (!query) throw new AppError("VALIDATION", "query is required", 400);
-  const kind = String(args.kind ?? "all").toLowerCase();
-  const options: Record<string, unknown> = { maxResults: positive(args.max_results, 20) };
-  if (kind === "card") options.prefix = "recall/managed/cards";
-  else if (kind === "markdown") options.excludePrefix = "recall/managed/cards";
-  else if (kind !== "all") throw new AppError("VALIDATION", `unsupported recall_search kind: ${kind}`, 400);
-
-  const results = await recallStub(ctx).search(query, options) as Record<string, unknown>[];
-  const decorated = results.map((result) => {
-    const path = String(result.path ?? "");
-    const frontmatter = (result.frontmatter ?? {}) as Record<string, unknown>;
-    const filename = path.split("/").pop() ?? path;
-    return {
-      ...result,
-      id: path,
-      title: frontmatter.title ?? filename.replace(/\.[^.]+$/, ""),
-      url: citationUrl(ctx.publicUrl, path),
-    };
-  });
-  return {
-    query, recall_kind: kind, results: decorated, count: decorated.length,
-    recall_store: RECALL_STORE, recall_endpoint: ctx.publicUrl,
-  };
-}
-
-async function recallRead(args: Record<string, unknown>, ctx: ToolContext): Promise<Record<string, unknown>> {
-  const path = String(args.path ?? "").trim();
-  if (!path) throw new AppError("VALIDATION", "path is required", 400);
-  if (path.startsWith("private-notes/") || path.startsWith("notes/")) {
-    throw new AppError("VALIDATION", "private notes must be read through private_note_manage", 400);
-  }
-  const doc = await recallStub(ctx).recallRead(path);
-  if (!doc) throw new AppError("NOT_FOUND", "recall not found", 404);
-  const recall: Record<string, unknown> = {
-    path: doc.path,
-    body: doc.content,
-    frontmatter: doc.frontmatter,
-    size_bytes: doc.size_bytes,
-  };
-  if (args.include_raw === true) recall.raw_content = buildFrontmatter(doc.frontmatter, doc.content);
-  return { recall, recall_store: RECALL_STORE, recall_endpoint: ctx.publicUrl };
-}
-
-async function recallWrite(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
-  const target = String(args.target ?? "").toLowerCase();
-  const action = String(args.action ?? "").toLowerCase();
-  if (!target || !action) throw new AppError("VALIDATION", "target and action are required", 400);
-  const result = await recallWriteOperation(args, target, action, ctx);
-  const payload = {
-    ...result,
-    recall_target: target,
-    recall_action: action,
-    recall_endpoint: ctx.publicUrl,
-  };
-  const toolResult = toolTextResult(payload);
-  return ctx.appsEnabled ? { ...toolResult, _meta: toolUIResourceMeta(UI_URI.RECALL) } : toolResult;
-}
-
-async function recallWriteOperation(
-  args: Record<string, unknown>,
-  target: string,
-  action: string,
-  ctx: ToolContext,
-): Promise<Record<string, unknown>> {
-  const dryRun = args.dry_run === true || args.plan === true;
-  const confirmed = args.confirmed === true;
-  const recall = recallStub(ctx);
-
-  if (target === "card") {
-    const request = {
-      title: args.title as string | undefined,
-      content: args.content as string | undefined,
-      summary: args.summary as string | undefined,
-      path: args.path as string | undefined,
-      confirmed, overwrite: args.overwrite === true, allow_warnings: args.allow_warnings === true,
-    };
-    if (action === "plan" || (action === "create" && (dryRun || !confirmed))) {
-      return { ...(await recall.recallCardCapture(request)), dry_run: true };
-    }
-    if (action !== "create") throw new AppError("VALIDATION", "card only supports plan and create", 400);
-    return await recall.recallCardWrite(request);
-  }
-  if (target !== "markdown") throw new AppError("VALIDATION", "target must be card or markdown", 400);
-
-  const path = String(args.path ?? "").trim();
-  if (!path) throw new AppError("VALIDATION", "path is required", 400);
-  if (!isAllowedRecallPath(path)) throw new AppError("VALIDATION", "disallowed recall path", 400);
-  const maxBytes = positive(args.max_bytes, DEFAULT_DIFF_MAX_BYTES);
-
-  if (action === "delete") {
-    if (dryRun) {
-      const current = await recall.recallDocument(path);
-      if (!current) throw new AppError("NOT_FOUND", "recall not found", 404);
-      return { path, dry_run: true, would_delete: true, size_bytes: current.size_bytes };
-    }
-    if (!confirmed) throw new AppError("CONFIRMATION_NEEDED", "confirm delete", 400);
-    await recall.recallDelete(path, { confirmed: true });
-    return { path, deleted: true };
-  }
-  if (action === "update_fact") return updateRecallFacts(args, path, ctx);
-
-  let content = String(args.content ?? "");
-  let overwrite = false;
-  let beforeEdit: string | undefined;
-  switch (action) {
-    case "plan":
-    case "create":
-      break;
-    case "replace":
-      overwrite = true;
-      break;
-    case "append":
-    case "patch": {
-      const current = await recall.recallDocument(path);
-      if (!current) throw new AppError("NOT_FOUND", "recall not found", 404);
-      const appendText = action === "append" ? String(args.append ?? content) : "";
-      if (action === "append" && appendText.trim() === "") {
-        throw new AppError("VALIDATION", "append or content is required", 400);
-      }
-      const section = action === "patch" ? String(args.section ?? "") : "";
-      let sectionContent = action === "patch" ? String(args.section_content ?? "") : "";
-      if (section.trim() !== "" && sectionContent === "") sectionContent = content;
-      const patched = applyMarkdownPatch(
-        current.content,
-        action === "patch" ? String(args.old ?? "") : "",
-        action === "patch" ? String(args.new ?? "") : "",
-        section,
-        sectionContent,
-        appendText,
-      );
-      beforeEdit = current.content;
-      content = patched.content;
-      overwrite = true;
-      break;
-    }
-    case "diff": {
-      const current = await recall.recallDocument(path);
-      if (!current) throw new AppError("NOT_FOUND", "recall not found", 404);
-      let proposed = content;
-      let changeCount = 0;
-      if (proposed === "") {
-        const patched = applyMarkdownPatch(
-          current.content,
-          String(args.old ?? ""),
-          String(args.new ?? ""),
-          String(args.section ?? ""),
-          String(args.section_content ?? ""),
-          String(args.append ?? ""),
-        );
-        proposed = patched.content;
-        changeCount = patched.changes;
-      }
-      const diff = unifiedDiff(path, current.content, proposed, maxBytes);
-      return {
-        path, changed: current.content !== proposed, diff,
-        truncated: byteLength(diff) >= maxBytes, change_count: changeCount,
-      };
-    }
-    default:
-      throw new AppError("VALIDATION", `unsupported markdown action: ${action}`, 400);
-  }
-
-  // Non-inbox writes need explicit confirmation; inbox create does not.
-  const previewOnly = action === "plan" || dryRun
-    || ((action === "replace" || action === "append" || action === "patch") && !confirmed);
-  if (previewOnly) {
-    const result: Record<string, unknown> = {
-      dry_run: true, confirmed, path, proposed_content: content, overwrite,
-    };
-    if (beforeEdit !== undefined) {
-      const diff = unifiedDiff(path, beforeEdit, content, maxBytes);
-      result.changed = beforeEdit !== content;
-      result.diff = diff;
-      result.truncated = byteLength(diff) >= maxBytes;
-    }
-    return result;
-  }
-
-  if (byteLength(content) > RECALL_MAX_BYTES) throw new AppError("VALIDATION", "file too large", 400);
-  await recall.recallWrite(path, content, { overwrite, confirmed });
-  const stored = await recall.recallRead(path);
-  return {
-    recall: stored ? { path: stored.path, body: stored.content, frontmatter: stored.frontmatter, size_bytes: stored.size_bytes } : null,
-    recall_store: RECALL_STORE,
-  };
-}
-
-async function updateRecallFacts(
-  args: Record<string, unknown>,
-  path: string,
-  ctx: ToolContext,
-): Promise<Record<string, unknown>> {
-  const facts: Record<string, string> = {};
-  const key = String(args.key ?? "").trim();
-  if (key) {
-    if (args.value === undefined || args.value === "") throw new AppError("VALIDATION", "value is required when key is provided", 400);
-    facts[key] = String(args.value);
-  }
-  for (const [rawKey, value] of Object.entries(isPlainObject(args.facts) ? args.facts : {})) {
-    const factKey = rawKey.trim();
-    if (factKey) facts[factKey] = String(value);
-  }
-  const recall = recallStub(ctx);
-  const current = await recall.recallDocument(path);
-  if (!current) throw new AppError("NOT_FOUND", "recall not found", 404);
-  const updated = updateMarkdownFacts(
-    current.content, String(args.section ?? ""), facts, args.append_if_missing === true,
-  );
-  const maxBytes = positive(args.max_bytes, DEFAULT_DIFF_MAX_BYTES);
-  const diff = unifiedDiff(path, current.content, updated.content, maxBytes);
-  const changed = updated.content !== current.content;
-  const preview: Record<string, unknown> = {
-    path, changed, confirmed: args.confirmed === true, updates: updated.updates, diff,
-    truncated: byteLength(diff) >= maxBytes,
-  };
-  if (args.dry_run === true || args.confirmed !== true || !changed) {
-    return { ...preview, dry_run: true };
-  }
-  await recall.recallWrite(path, updated.content, { overwrite: true, confirmed: true });
-  const stored = await recall.recallRead(path);
-  return {
-    ...preview, written: true,
-    recall: stored ? { path: stored.path, body: stored.content, frontmatter: stored.frontmatter, size_bytes: stored.size_bytes } : null,
-  };
-}
-
-async function recallMaintain(args: Record<string, unknown>, ctx: ToolContext): Promise<Record<string, unknown>> {
-  const action = String(args.action ?? "list").toLowerCase() || "list";
-  const recall = recallStub(ctx);
-  switch (action) {
-    case "list": {
-      const entries = await recall.recallList(args.prefix as string | undefined, positive(args.max_entries, 200));
-      return { entries, count: (entries as unknown[]).length, recall_action: action, recall_endpoint: ctx.publicUrl };
-    }
-    case "lint":
-      return { ...(await lintRecall(args, ctx)), recall_action: action, recall_endpoint: ctx.publicUrl };
-    case "embedding_status":
-      return { ...(await embeddingStatus(ctx)), recall_action: action, recall_endpoint: ctx.publicUrl };
-    case "reindex":
-    case "reindex_cards":
-      // Workers embeds at query time; no vector index is persisted, so a
-      // "reindex" would be a no-op success. Fail loudly instead.
-      throw new AppError(
-        "EMBEDDING_REINDEX_UNSUPPORTED",
-        "Recall embedding reindex is not implemented in the Workers edition: vectors are computed per query and never persisted (no filesystem, no R2/Vectorize binding)",
-        501,
-      );
-    default:
-      throw new AppError("VALIDATION", `unsupported recall maintenance action: ${action}`, 400);
-  }
-}
-
-async function lintRecall(args: Record<string, unknown>, ctx: ToolContext): Promise<Record<string, unknown>> {
-  return recallStub(ctx).recallLint({
-    prefix: args.prefix as string | undefined,
-    maxEntries: positive(args.max_entries, 200),
-    maxFindings: positive(args.max_findings, 200),
-    terms: Array.isArray(args.terms) && args.terms.length > 0 ? args.terms.map(String) : undefined,
-    regex: args.regex === true,
-  });
-}
-
-async function embeddingStatus(ctx: ToolContext): Promise<Record<string, unknown>> {
-  const cfg = await ctx.control.embeddingConfig();
-  const status: Record<string, unknown> = {
-    ok: true, enabled: !!cfg.enabled, model: cfg.model, configured: !!(cfg.enabled && cfg.endpoint),
-  };
-  if (cfg.endpoint) status.endpoint = cfg.endpoint;
-  if (!status.configured) {
-    status.reason = "embedding service is not configured";
-    return status;
-  }
-  try {
-    const vectors = await embedTexts(cfg, ["ping"]);
-    status.reachable = vectors.length === 1;
-    if (!status.reachable) status.error = "embedding endpoint returned no vectors";
-  } catch (err) {
-    status.reachable = false;
-    status.error = err instanceof Error ? err.message : "embedding endpoint unreachable";
-  }
-  return status;
-}
-
-// ---- private_note_manage ---------------------------------------------------
-
-async function privateNoteManage(args: Record<string, unknown>, ctx: ToolContext): Promise<Record<string, unknown>> {
-  const action = String(args.action ?? "").toLowerCase();
-  if (!action) throw new AppError("VALIDATION", "action is required", 400);
-  const recall = recallStub(ctx);
-  let payload: Record<string, unknown>;
-
-  switch (action) {
-    case "search": {
-      const query = String(args.query ?? "").trim();
-      const limit = Math.min(Math.max(Number(args.max_results) || 8, 1), 100);
-      const all = await recall.privateNoteSearch(query) as Record<string, unknown>[];
-      payload = {
-        query, root: "recall-do://private-notes", results: all.slice(0, limit), count: Math.min(all.length, limit),
-        metadata_only: true,
-      };
-      break;
-    }
-    case "read": {
-      const path = String(args.path ?? "").trim();
-      if (!path) throw new AppError("VALIDATION", "path is required", 400);
-      const note = await recall.privateNoteRead(path, Number(args.max_bytes) || undefined);
-      if (!note) throw new AppError("PRIVATE_NOTE_NOT_FOUND", "private note not found", 404);
-      payload = note;
-      break;
-    }
-    case "write":
-      payload = await recall.privateNoteUpsert({
-        path: args.path as string | undefined,
-        category: args.category as string | undefined,
-        title: args.title as string | undefined,
-        summary: args.summary as string | undefined,
-        tags: Array.isArray(args.tags) ? args.tags.map(String) : undefined,
-        content: args.content as string | undefined,
-        confirmed: args.confirmed === true,
-        overwrite: args.overwrite === true,
-      }, await ctx.control.masterSecret());
-      break;
-    case "delete": {
-      const path = String(args.path ?? "").trim();
-      if (!path) throw new AppError("VALIDATION", "path is required", 400);
-      await recall.privateNoteDelete(path, args.confirmed === true);
-      payload = { path, deleted_plaintext: true, deleted_encrypted: true };
-      break;
-    }
-    case "status":
-      payload = await recall.privateNoteStatus(String(args.status_action ?? "check"));
-      break;
-    case "maintain":
-      payload = await recall.privateNoteMaintain(String(args.maintenance_action ?? ""), await ctx.control.masterSecret());
-      break;
-    default:
-      throw new AppError("VALIDATION", `unsupported private note action: ${action}`, 400);
-  }
-  return {
-    ...payload,
-    action,
-    private_note_store: "NexusDock Private Notes",
-    recall_endpoint: ctx.publicUrl,
-  };
-}
-
-// ---- workflow_template_manage ----------------------------------------------
-
-async function workflowTemplateManage(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
-  const action = String(args.action ?? "").toLowerCase();
-  if (!action) throw new AppError("VALIDATION", "action is required", 400);
-  const result = await recallStub(ctx).workflow(action, args) as Record<string, unknown>;
-  return toolTextResult(result);
 }
 
 // ---- MCP App resources -----------------------------------------------------
@@ -1255,13 +909,3 @@ async function readResource(
     : `MCP App resource ${uri} has no AgentDock provider for contract ${contract}`);
 }
 
-// ---- helpers ---------------------------------------------------------------
-
-function positive(value: unknown, fallback: number): number {
-  const parsed = Number(value);
-  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
-}
-
-function byteLength(value: string): number {
-  return new TextEncoder().encode(value).length;
-}

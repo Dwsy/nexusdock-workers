@@ -246,10 +246,6 @@ function stubMcp(node: StubNode, defaultNodeId: string) {
         },
       }),
     },
-    RECALL: {
-      idFromName: () => "global",
-      get: () => ({ workflowList: async () => [], recallIndexItems: async () => [] }),
-    },
   };
   const rpc = async (method: string, params: Record<string, unknown> = {}, meta?: Record<string, unknown>) =>
     handleMcpRpc(

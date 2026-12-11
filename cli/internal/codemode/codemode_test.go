@@ -466,8 +466,8 @@ func TestRenderToolsDTS(t *testing.T) {
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"node_id":{"type":"string"},"x":{"type":"string"}}}`),
 		},
 		{
-			Name:        "recall-search",
-			Description: "Search recall",
+			Name:        "nexus-search",
+			Description: "Search nexus",
 			InputSchema: json.RawMessage(`{
 				"type": "object",
 				"properties": {
@@ -502,7 +502,7 @@ func TestRenderToolsDTS(t *testing.T) {
 	expectedSnippets := []string{
 		"agentdock_context(args?: Record<string, any>): Promise<any>;",
 		`read_file(args: { max_bytes?: number; path: string; start_line?: number }): Promise<any>;`,
-		`"recall-search"(args: { kind?: "all" | "markdown" | "card"; meta?: { exact: boolean }; query: string; tags?: string[] }): Promise<any>;`,
+		`"nexus-search"(args: { kind?: "all" | "markdown" | "card"; meta?: { exact: boolean }; query: string; tags?: string[] }): Promise<any>;`,
 	}
 	for _, want := range expectedSnippets {
 		if !strings.Contains(dts, want) {

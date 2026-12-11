@@ -2,6 +2,8 @@
 
 按时间顺序记录所有关键技术决策。15 条决策，每条格式：背景 → 选项 → 选择 → 依据/取证 → 代价。这是"为什么这么写"的权威来源；"写了什么"见 IMPLEMENTATION.md，"进度"见 PROGRESS.md。
 
+> 状态更新（2026-12-10）：Embedding/向量/语义搜索能力已移除。下文涉及 `EMBEDDING_REINDEX_UNSUPPORTED`、`WORKFLOW_VECTOR_INDEX_UNSUPPORTED`、`recallBatchForSemantic` 等条目均为历史决策，不再代表当前实现。
+
 ---
 
 ## D1 · 重写而非搬运 / 配置（2026-11-17）
@@ -329,6 +331,16 @@
 
 ---
 
+## D26 · 诊断包与节点版本视图：只读脱敏聚合、版本不一致只告警（2026-12-11）
+
+- **背景**：排障时要拼 system / ops / traces / usage / 工具策略 / 节点清单五处数据，逐个接口抄很慢，且没有任何一处能证明「发出去的包不含密钥」。另一边节点版本全程已在库里（`agentdock_devices.version`，`listNodes` 的 `SELECT d.*` 经 `withNodeCapabilities` 与路由 `publicNode` 透传到前端 `NodeRecord.version`），前端却从不展示，混版本部署根本看不出来。
+- **选择**：新增管理员会话端点 `GET /v1/system/diagnostic`（`requireFullSession`，与 ops/status 同模式；MCP bearer 单独访问 401），`ControlDO.diagnosticReport({tracesLimit})` 聚合既有 `systemStatus/opsReport/tracesReport/usageReport` 与工具策略状态（`toolProfileState` 的 getter），节点只取安全列投影（name/version/online/last_seen/capabilities_count），工具策略只出 profile 名与 enabled/disabled 计数，traces 丢弃原始 User-Agent（client），ops message 截断到 200 字。本质是显式列白名单：禁止 `SELECT *` 后裸传，日志/审计/备份等既有面不复用作数据源。代价是节点投影与库表结构要两次同步——加列不会自动进诊断包，这正是要点：新增列默认「不外泄」，需要的显式加进白名单并补脱敏断言。前端版本不一致只在 ≥2 个版本桶时上方加一条 `nx-alert` warning 并在节点表加版本列（缺失显示 `—`），不阻断任何操作。
+- **明确排除**（不进诊断包的敏感列，源码注释与测试断言双写清单）：`users.password_hash/password_algorithm`、`user_sessions.token_hash`、`auth_tokens.token_hash`、`oauth_grants.access_token_hash/refresh_token_hash`、`oauth_refresh_token_history.token_hash`、`app_meta.master_secret` 与 MCP 访问令牌等应用级密钥密文、`runtime_ai_setting_secrets` 的 stage3 api key 密文、`agentdock_pairing_codes.code_hash`、`agentdock_devices.tool_contract_hash/device_id/capabilities_json`，以及 traces 的原始 `client`（User-Agent）。
+- **代价**：端点本身有 ~1 次聚合开销（五个既有 report 并行 + 一次节点投影查询），`no-store` 不缓存——支持场景低频调用，可接受。诊断包会随状态变化，历史包不可复现，只能作当次快照归档。版本告警是纯前端聚合：老节点不报版本时落入 `—` 桶，误报为「混版本」只多一条 warning，不阻断；真要精确需要节点侧先补报，后续议题。
+- **验证**：`test/diagnostic.test.ts`（5 例）——未登录 401、MCP bearer 401、登录后结构含 system/ops/traces/nodes/tool_policy_summary、limit 钳制 1–50（9999→≤50、0/非法→默认 20）、响应 JSON 不含上述敏感键名与 seeded User-Agent/MCP 令牌值、节点行仅五列白名单；`npm run typecheck` 与 `npm run web:typecheck` 通过。`SCHEMA_VERSION` 保持 7（纯读端点，无表结构变化）。
+
+---
+
 ## 决策原则总结
 
 1. **取证优先**：限额、字节数、平台限制都联网/实测拿硬数字，不凭记忆（D9/D6/D12）。
@@ -336,3 +348,7 @@
 3. **本地过≠线上过**：平台运行时差异必须线上实测（D6/D12 两次踩坑）。
 4. **够用即止**：MCP 手写、R2 不做、Stage3 不实现——把精力放在能跑通的核心链路。
 5. **渐进可证**：每阶段可独立运行验证，决策与代码、测试一一对应。
+
+> 2026-12-11：recall / workflow 模板 / private notes 已整栈砍除（工具、存储、HTTP 路由、网页三页）；`agentdock_context.shared.rules` 现为空。
+- **2026-12-11（23:09）部署后验证**：线上版本 `7a42a719` 已生效，`/health`、`/ready` 200，`/v1/recall` 与 `/v1/workflow-templates` 404。DO 迁移（v2 deleted_classes）执行成功。下一次部署时记得删 `src/index.ts` 的 `RecallDO` 空壳导出。
+- **2026-12-11 整栈砍除 recall**（线上版本 `7a42a719`，2026-12-11 23:09 部署）：删除 `recall_*` 四个 MCP 工具、`workflow_template_manage`、`private_note_manage`、RecallDO 存储（文档/卡片/workflow 模板/private notes/evolution 数据销毁）、`/v1/recall*` 等路由与 Recall/Workflow/Evolution 网页三页；`agentdock_context.shared.rules` 现为空。此举与同日 agentdock 侧「remove vector search」互为镜像：记忆索引不再走 Nexus 中心化存储。

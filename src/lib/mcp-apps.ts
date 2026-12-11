@@ -16,15 +16,13 @@ import { UI_URI } from "./mcp-contract";
 /** Nexus-owned MCP Apps, always publishable when the apps toggle is on. */
 export const NEXUS_OWNED_APPS = [
   { uri: UI_URI.CONTEXT, view: "agentdock_context", title: "NexusDock context", description: "NexusDock fleet context and shared capability view." },
-  { uri: UI_URI.RECALL, view: "recall", title: "NexusDock Recall", description: "NexusDock Recall write result view." },
-  { uri: UI_URI.WORKFLOW, view: "workflow", title: "NexusDock workflow", description: "NexusDock workflow template match view." },
 ] as const;
 
 export function nexusOwnedApp(uri: string): (typeof NEXUS_OWNED_APPS)[number] | undefined {
   return NEXUS_OWNED_APPS.find((app) => app.uri === uri);
 }
 
-/** Stable resource name derived from the URI, e.g. `agentdock-recall`. */
+/** Stable resource name derived from the URI, e.g. `agentdock-context`. */
 export function mcpAppResourceName(uri: string): string {
   const name = uri.replace(/^ui:\/\/agentdock\//, "").replace(/\//g, "-").replace(/^-+|-+$/g, "");
   return name ? "agentdock-" + name : "agentdock-mcp-app";
@@ -132,38 +130,15 @@ pre{margin:6px 0 0;padding:8px 0 0;border-top:1px solid var(--border);max-height
           const detail = node.error ? node.error : (node.version || "") + (node.os ? " · " + node.os + "/" + (node.arch || "?") : "");
           return row(node.name || node.node_id, side, detail) + chips(node.capabilities);
         }).join(""));
-    html += listSection("Shared workflow templates", shared.workflow_templates, (item) => item && item.description);
-    html += listSection("Shared recall index", shared.recall && shared.recall.items, (item) => item && item.description);
     html += listSection("Shared rules", shared.rules, null);
     return html;
   }
 
-  function renderRecall(data) {
-    let html = "<h2>Recall</h2><p class=\"sub\">" + esc(data.recall_action || data.action || "result") + "</p>";
-    if (data.path || data.recall_target) html += row(data.path || "", esc(data.recall_target || ""));
-    if (Array.isArray(data.warnings) && data.warnings.length) html += section("Warnings", data.warnings.map((w) => '<div class="empty">' + esc(w) + "</div>").join(""));
-    if (data.diff) html += section("Diff", "<pre>" + esc(data.diff) + "</pre>");
-    if (data.recall && data.recall.frontmatter) html += section("Frontmatter", "<pre>" + esc(JSON.stringify(data.recall.frontmatter, null, 2)) + "</pre>");
-    if (!data.path && !data.diff && !data.warnings) html += section("Result", "<pre>" + esc(JSON.stringify(data, null, 2)) + "</pre>");
-    return html;
-  }
-
-  function renderWorkflow(data) {
-    let html = "<h2>Workflow templates</h2><p class=\"sub\">" + esc(data.action || "result") + "</p>";
-    if (data.recommended) html += row(data.recommended, "", data.recommendation_reason || "");
-    html += listSection("Candidates", data.candidates, (item) => item && item.reason);
-    html += listSection("Templates", data.templates, (item) => item && (item.title || item.description));
-    if (data.next_required_action) html += section("Next step", '<div class="empty">' + esc(data.next_required_action) + "</div>");
-    if (!data.candidates && !data.templates) html += section("Result", "<pre>" + esc(JSON.stringify(data, null, 2)) + "</pre>");
-    return html;
-  }
 
   function render(data) {
     if (!isObj(data)) { root.className = "waiting"; return; }
     root.className = "";
     if (EXPECTED_VIEW === "agentdock_context") root.innerHTML = renderFleet(data);
-    else if (EXPECTED_VIEW === "recall") root.innerHTML = renderRecall(data);
-    else if (EXPECTED_VIEW === "workflow") root.innerHTML = renderWorkflow(data);
     else root.innerHTML = section("Result", "<pre>" + esc(JSON.stringify(data, null, 2)) + "</pre>");
   }
 

@@ -3,6 +3,8 @@
 目标：把 Go 版 nexusdock 渐进式重写成能跑在 Cloudflare Workers 上的版本。
 每阶段结束都可运行、可验证。架构见 ARCHITECTURE.md。
 
+> 状态更新（2026-12-10）：Embedding/向量/语义搜索能力已移除，Recall 搜索统一为字段加权词法检索。下文相关条目为历史进度记录。
+
 ## 状态总览
 
 | 阶段 | 内容 | 状态 |
@@ -407,3 +409,5 @@ workerd 日志里的 "uncaught exception ... NXErr:..." 是 DO 抛错被路由�
 - **新增测试**：`test/forward-headers.test.ts`（4 项：整份放行、凭证拦截且大小写不敏感、键小写与空值丢弃、`content-type` 照实转发）；`test/rpc.test.ts` 端到端补 `origin` / `referer` / `cf-*` / `sec-fetch-site` 断言；`agentdock/internal/observability/context_test.go` 新增「真实浏览器头集合不被截断」用例（样本 25 条，旧上限 16 会先失败）。
 - **验证**：`npm run typecheck` 通过；全量 **26 文件 / 146 用例**全绿；`agentdock` 侧 `go test ./internal/observability/ ./internal/runtimeapi/ ./internal/nexusbridge/` 全绿（154 + 185），`gofmt` 与 `go vet` 无告警。
 - **已知取舍**：节点 trace 里的 `content-type` 是客户端声明值，可能与信封中的 JSON body 不一致（看 body 判断载荷类型）；`host` / `content-length` 原样进记录，读的人容易误读成「节点收到了这个 host」；`x-forwarded-for` 可被客户端伪造，溯源时不能当真实来源 IP。
+
+> 2026-12-11：recall / workflow 模板 / private notes 已整栈砍除（工具、存储、HTTP 路由、网页三页）；`agentdock_context.shared.rules` 现为空。

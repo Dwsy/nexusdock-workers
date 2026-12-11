@@ -202,9 +202,9 @@ func newMockServer(t *testing.T) (*httptest.Server, *mockServerState, *client.Cl
 					},
 				},
 				{
-					"name":        "recall_search",
-					"title":       "Recall Search",
-					"description": "Search shared central recall",
+					"name":        "nexus_search",
+					"title":       "Nexus Search",
+					"description": "Search shared nexus index",
 					"inputSchema": map[string]any{
 						"type": "object",
 						"properties": map[string]any{
@@ -291,7 +291,7 @@ func newMockServer(t *testing.T) (*httptest.Server, *mockServerState, *client.Cl
 					},
 				})
 
-			case "recall_search":
+			case "nexus_search":
 				writeJSON(w, http.StatusOK, map[string]any{
 					"jsonrpc": "2.0",
 					"id":      req.ID,
@@ -638,13 +638,13 @@ func TestToolsOpsAndAutoInjectNodeID(t *testing.T) {
 		`{"id":"tl1","op":"tools.list"}`,
 		`{"id":"tl2","op":"tools.list","node_id":"node_beta"}`,
 		`{"id":"tl3","op":"tools.list","search":"shell"}`,
-		`{"id":"ts1","op":"tools.search","search":"recall"}`,
+		`{"id":"ts1","op":"tools.search","search":"nexus"}`,
 		`{"id":"ti1","op":"tools.inspect","tool":"bash"}`,
 		`{"id":"ti2","op":"tools.inspect","tool":"nonexistent"}`,
 		// Auto-injects DefaultNode for bash (which requires node_id)
 		`{"id":"tc1","op":"tools.call","tool":"bash","args":{"cmd":"echo hi"}}`,
-		// Does NOT inject node_id for recall_search (schema has no node_id)
-		`{"id":"tc2","op":"tools.call","tool":"recall_search","args":{"query":"abc"}}`,
+		// Does NOT inject node_id for nexus_search (schema has no node_id)
+		`{"id":"tc2","op":"tools.call","tool":"nexus_search","args":{"query":"abc"}}`,
 		// Raw=true returns full MCPToolCallResult envelope
 		`{"id":"tc3","op":"tools.call","tool":"bash","node_id":"node_alpha","args":{"cmd":"echo hi"},"raw":true}`,
 		// IsError=true returns ok=false with code=TOOL_ERROR
@@ -673,9 +673,9 @@ func TestToolsOpsAndAutoInjectNodeID(t *testing.T) {
 	if list, ok := resps[2].Result.([]any); !ok || len(list) != 1 {
 		t.Errorf("tl3 expected 1 tool for search=shell, got %#v", resps[2].Result)
 	}
-	// ts1: tools.search "recall" -> recall_search
+	// ts1: tools.search "nexus" -> nexus_search
 	if list, ok := resps[3].Result.([]any); !ok || len(list) != 1 {
-		t.Errorf("ts1 expected 1 tool for recall, got %#v", resps[3].Result)
+		t.Errorf("ts1 expected 1 tool for nexus, got %#v", resps[3].Result)
 	}
 	// ti1: inspect bash
 	if !resps[4].OK {
@@ -692,7 +692,7 @@ func TestToolsOpsAndAutoInjectNodeID(t *testing.T) {
 	if m, ok := resps[6].Result.(map[string]any); !ok || m["node"] != "node_alpha" || m["stdout"] != "hello" {
 		t.Errorf("tc1 unexpected unwrapped result: %#v", resps[6].Result)
 	}
-	// tc2: recall_search did not receive node_id
+	// tc2: nexus_search did not receive node_id
 	if m, ok := resps[7].Result.(map[string]any); !ok || m["has_node_id"] != false {
 		t.Errorf("tc2 expected has_node_id=false, got %#v", resps[7].Result)
 	}

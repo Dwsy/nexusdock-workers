@@ -64,21 +64,6 @@ it("artifact sign validates sha format", async () => {
   expect(res.status).toBe(400);
 });
 
-it("private note encrypted backup round-trips and verifies", async () => {
-  const write = await call("/v1/private-notes/write", {
-    method: "POST", headers: hdrs(),
-    body: JSON.stringify({ path: "enc-note.md", content: "---\ntitle: Encrypted\ntags: secret\n---\nbackup this body", confirmed: true }),
-  });
-  expect(write.status).toBe(200);
-  expect(((await write.json()) as any).encrypted).toBe(true);
-
-  const status = await call("/v1/private-notes/status", { method: "POST", headers: hdrs(), body: "{}" });
-  const s = await status.json() as any;
-  expect(s.encrypted_backup_ok).toBe(true);
-  expect(s.invalid).toBe(0);
-  expect(s.stale).toBe(0);
-});
-
 it("full chunked artifact download validates SHA before returning bytes", async () => {
   const testEnv = env as any;
   const control = testEnv.CONTROL.get(testEnv.CONTROL.idFromName("global"));

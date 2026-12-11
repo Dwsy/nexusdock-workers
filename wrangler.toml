@@ -13,14 +13,16 @@ class_name = "ControlDO"
 name = "NODE"
 class_name = "NodeDO"
 
-# P5: recall / workflow / private-notes index
-[[durable_objects.bindings]]
-name = "RECALL"
-class_name = "RecallDO"
-
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["ControlDO", "NodeDO", "RecallDO"]
+
+# RecallDO 已整栈砍除（2026-12-11）：v2 声明删除该类及其全部 DO 实例
+# （recall 文档/卡片/workflow 模板/private notes/evolution 数据随之销毁）。
+# src/index.ts 的 RecallDO 空壳导出须在本迁移生效后于下一次部署删除。
+[[migrations]]
+tag = "v2"
+deleted_classes = ["RecallDO"]
 
 [assets]
 directory = "./public"

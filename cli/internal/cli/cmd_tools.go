@@ -357,13 +357,7 @@ func isNexusCanonicalTool(name string) bool {
 	switch name {
 	case "agentdock_context",
 		"node_tool_search",
-		"node_tool_call",
-		"recall_search",
-		"recall_read",
-		"recall_write",
-		"recall_maintain",
-		"workflow_template_manage",
-		"private_note_manage":
+		"node_tool_call":
 		return true
 	default:
 		return false

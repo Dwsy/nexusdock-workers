@@ -132,9 +132,9 @@ const phases = [
   {id:"P7",t:"前端运维",d:"复用原版编译好的 React SPA（web_dist → public/），用 Workers Static Assets 托管。加了完整安全头和远程 admin 初始化通道。",
    feats:["SPA 静态资源 immutable 缓存","SPA fallback no-store","CSP/COOP/CORP/X-Frame 安全头","NEXUS_ADMIN_BOOTSTRAP 远程初始化","scripts/deploy.sh 一键部署"],
    code:`<span class="cm">// wrangler.toml</span>\n[assets]\ndirectory = <span class="str">"./public"</span>\nbinding = <span class="str">"ASSETS"</span>\nrun_worker_first = <span class="kw">true</span>\n\n<span class="cm">// 路由：静态资源 vs SPA fallback</span>\n<span class="kw">if</span> (path.<span class="fn">startsWith</span>(<span class="str">"/ui/assets/"</span>)) {\n  <span class="kw">return</span> <span class="fn">serveAsset</span>(req, {cache:<span class="str">"immutable"</span>});\n}\n<span class="kw">if</span> (!path.<span class="fn">includes</span>(<span class="str">"."</span>)) {\n  <span class="kw">return</span> <span class="fn">serveAsset</span>(<span class="str">"/index.html"</span>, {cache:<span class="str">"no-store"</span>});\n}`},
-  {id:"P8",t:"AI 增强",d:"Embedding 语义搜索作为可选增强，失败自动降级。API key 用 AES-GCM 加密存储不回显；外部 endpoint 挂了就退到本地 bigram embedding 或纯词法。",
-   feats:["OpenAI 兼容 embedding 客户端","RRF 融合词法 + 语义排序","无外部服务时本地 bigram 降级","API key HKDF+AES-GCM 加密","设置端点永不回显密文"],
-   code:`<span class="cm">// src/routes/ai.ts — 语义搜索，失败降级</span>\n<span class="kw">try</span> {\n  <span class="kw">if</span> (cfg.enabled && cfg.endpoint) {\n    vectors = <span class="kw">await</span> <span class="fn">embedTexts</span>(cfg, [query, ...docs]);\n  } <span class="kw">else</span> {\n    qVec = <span class="fn">localEmbed</span>(query);  <span class="cm">// 本地降级</span>\n  }\n} <span class="kw">catch</span> {\n  <span class="kw">return</span> lexicalIds.<span class="fn">map</span>((id,i)=>({id, score:<span class="num">1</span>/(<span class="num">60</span>+i)})); <span class="cm">// 纯词法兜底</span>\n}\n<span class="kw">return</span> <span class="fn">rrfFuse</span>(lexicalIds, semanticIds);`}
+  {id:"P8",t:"AI 设置",d:"仅保留 Stage3 模型连通探测（API key AES-GCM 加密存储不回显）。向量/语义搜索能力已于 2026-12-10 移除，Recall 搜索统一走字段加权词法检索。",
+   feats:["Stage3 聊天补全探活","API key HKDF+AES-GCM 加密","设置端点永不回显密文","Recall 字段加权词法检索"],
+   code:`<span class="cm">// src/do/RecallDO.ts — 字段加权词法搜索</span>\n<span class="kw">for</span> (<span class="kw">const</span> term <span class="kw">of</span> terms) {\n  <span class="kw">if</span> (filename.<span class="fn">includes</span>(term)) score += <span class="num">8</span>;\n  <span class="kw">if</span> (fmText.<span class="fn">includes</span>(term)) score += <span class="num">7</span>;\n  <span class="kw">if</span> (title.<span class="fn">includes</span>(term)) score += <span class="num">6</span>;\n  <span class="kw">if</span> (path.<span class="fn">includes</span>(term)) score += <span class="num">5</span>;\n  score += lowerBody.<span class="fn">split</span>(term).length - <span class="num">1</span>;  <span class="cm">// 正文 +1/次</span>\n}\n<span class="kw">if</span> (lowerBody.<span class="fn">includes</span>(query)) score += <span class="num">20</span>;  <span class="cm">// 整句命中</span>`}
 ];
 
 const tabs=document.getElementById('tabs'), card=document.getElementById('phaseCard');
@@ -173,5 +173,5 @@ document.getElementById('run').onclick=()=>{if(running)return;running=true;let n
 document.getElementById('reset').onclick=()=>{draw(0);running=false};
 draw(0);
 </script>
-</body>
+<p style="margin-top:16px;color:#9a9aa4">2026-12-11：recall / workflow 模板 / private notes 已整栈砍除。</p></body>
 </html>

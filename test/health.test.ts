@@ -32,7 +32,7 @@ describe("P0 health & readiness", () => {
   });
 
   it("all DO bindings are wired (probes)", async () => {
-    for (const p of ["control", "node", "recall"]) {
+    for (const p of ["control", "node"]) {
       const res = await worker.fetch(
         new Request(`https://example.com/__probe/${p}`),
         env,

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { Copy, Download, RefreshCw } from "lucide-react";
 import { apiRequest } from "../api/client";
-import type { NodeRecord, OpsReport, SystemStatus, UsageReport } from "../api/types";
+import type { DiagnosticReport, NodeRecord, OpsReport, SystemStatus, TraceReport, UsageReport } from "../api/types";
 import { EmptyState, ErrorBanner, LoadingState } from "../components/StateViews";
 import { StatusBadge } from "../components/StatusBadge";
 import { useI18n } from "../i18n";
@@ -37,10 +37,7 @@ interface RuntimeSnapshot {
 }
 
 interface ContentStats {
-  recall: number;
-  cards: number;
-  workflows: number;
-  evolution: number;
+  nodes?: number;
 }
 
 interface SectionFailure {
@@ -52,6 +49,7 @@ interface OverviewData {
   status: SystemStatus | null;
   ops: OpsReport | null;
   usage: UsageReport | null;
+  traces: TraceReport | null;
   content: ContentStats;
   failures: SectionFailure[];
 }
@@ -93,6 +91,22 @@ function parseRuntime(payload: NodeOverviewPayload | null): RuntimeSnapshot | nu
   };
 }
 
+/** Group nodes by reported version (missing/empty version counts as one bucket). */
+function groupNodeVersions(list: NodeRecord[]): { version: string; total: number; online: number }[] {
+  const byVersion = new Map<string, { version: string; total: number; online: number }>();
+  for (const n of list) {
+    const version = typeof n.version === "string" && n.version.trim() ? n.version.trim() : "—";
+    const bucket = byVersion.get(version) ?? { version, total: 0, online: 0 };
+    bucket.total += 1;
+    if (n.online) bucket.online += 1;
+    byVersion.set(version, bucket);
+  }
+  // Stable order: most nodes first, then version string.
+  return [...byVersion.values()].sort(
+    (a, b) => b.total - a.total || a.version.localeCompare(b.version),
+  );
+}
+
 function errorCode(err: unknown): string {
   if (err && typeof err === "object" && "code" in err) {
     const code = (err as { code?: unknown }).code;
@@ -116,19 +130,19 @@ export function OverviewPage({
   const [runtimeLoading, setRuntimeLoading] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
+  const [diagBusy, setDiagBusy] = useState<"download" | "copy" | null>(null);
+  const [diagError, setDiagError] = useState<unknown>(null);
+  const [diagNotice, setDiagNotice] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [status, ops, usage, recall, cards, wf, evo] = await Promise.allSettled([
+      const [status, ops, usage, traces] = await Promise.allSettled([
         apiRequest<SystemStatus>("/v1/system/status"),
         apiRequest<OpsReport>("/v1/system/ops"),
         apiRequest<UsageReport>("/v1/system/usage"),
-        apiRequest<{ entries?: unknown[] }>("/v1/recall?max_entries=200"),
-        apiRequest<{ cards?: unknown[] }>("/v1/recall/cards"),
-        apiRequest<{ templates?: unknown[] }>("/v1/workflow-templates?status=active"),
-        apiRequest<{ count?: number; records?: unknown[] }>("/v1/evolution/lifecycle"),
+        apiRequest<TraceReport>("/v1/system/traces?limit=50"),
       ]);
       if (status.status === "rejected") throw status.reason;
 
@@ -139,21 +153,14 @@ export function OverviewPage({
       };
       section(t("overview.sectionOps"), ops);
       section(t("overview.sectionUsage"), usage);
-      section(t("overview.sectionRecall"), recall);
-      section(t("overview.sectionCards"), cards);
-      section(t("overview.sectionWorkflows"), wf);
-      section(t("overview.sectionEvolution"), evo);
+      section(t("overview.sectionTraces"), traces);
 
       setData({
         status: status.value,
         ops: ops.status === "fulfilled" ? ops.value : null,
         usage: usage.status === "fulfilled" ? usage.value : null,
-        content: {
-          recall: recall.status === "fulfilled" ? (recall.value.entries?.length ?? 0) : 0,
-          cards: cards.status === "fulfilled" ? (cards.value.cards?.length ?? 0) : 0,
-          workflows: wf.status === "fulfilled" ? (wf.value.templates?.length ?? 0) : 0,
-          evolution: evo.status === "fulfilled" ? (evo.value.count ?? evo.value.records?.length ?? 0) : 0,
-        },
+        traces: traces.status === "fulfilled" ? traces.value : null,
+        content: {},
         failures,
       });
     } catch (err) {
@@ -194,14 +201,19 @@ export function OverviewPage({
     void loadRuntime();
   }, [loadRuntime]);
 
+  // B4: version skew across the fleet is a warning, never a blocker (D26).
+  const versionGroups = useMemo(() => groupNodeVersions(nodes), [nodes]);
+  const versionWarning =
+    versionGroups.length >= 2
+      ? versionGroups.map((g) => `${g.version} ×${g.total} (${t("overview.versionOnline", { n: g.online })})`).join(" · ")
+      : null;
+
   const onlineCount = nodes.filter((n) => !!n.online).length;
   const windowHours = data?.ops?.error_window_hours ?? 24;
   const errorSummary = data?.ops?.error_summary;
   const recentErrors = data?.ops?.recent_errors ?? [];
+  const traces = data?.traces?.items ?? [];
 
-  const contentTotal = data
-    ? data.content.recall + data.content.cards + data.content.workflows + data.content.evolution
-    : 0;
 
   const quota = useMemo(() => {
     const usage = data?.usage;
@@ -232,6 +244,65 @@ export function OverviewPage({
     [t],
   );
 
+  /** C2: "下载诊断包" — fetch the redacted bundle and download it as JSON. */
+  const downloadDiagnostic = useCallback(async () => {
+    setDiagBusy("download");
+    setDiagError(null);
+    setDiagNotice(null);
+    try {
+      const report = await apiRequest<DiagnosticReport>("/v1/system/diagnostic?limit=20");
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-").replace("T", "_").slice(0, 19);
+      const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      try {
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `nexus-diagnostic-${stamp}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+      setDiagNotice(t("overview.diagnosticDownloaded"));
+    } catch (err) {
+      setDiagError(err);
+    } finally {
+      setDiagBusy(null);
+    }
+  }, [t]);
+
+  /** C2: "复制诊断摘要" — a short plain-text digest for pasting into a report. */
+  const copyDiagnosticSummary = useCallback(async () => {
+    setDiagBusy("copy");
+    setDiagError(null);
+    setDiagNotice(null);
+    try {
+      const report = await apiRequest<DiagnosticReport>("/v1/system/diagnostic?limit=20");
+      const dist = groupNodeVersions(nodes)
+        .map((g) => `${g.version}×${g.total}`)
+        .join(", ");
+      const lines = [
+        t("overview.diagnosticSummaryTitle"),
+        t("overview.diagnosticSummaryLine", {
+          version: report.system.version ?? "—",
+          schema: report.system.schema_version ?? "—",
+          nodes: report.nodes.length,
+          online: report.nodes.filter((n) => n.online).length,
+          errors: report.ops.error_summary?.count ?? 0,
+          traces: report.traces.items.length,
+        }),
+        t("overview.diagnosticSummaryVersions", { dist: dist || "—" }),
+      ];
+      await navigator.clipboard.writeText(lines.join("\n"));
+      setDiagNotice(t("overview.diagnosticCopied"));
+    } catch (err) {
+      setDiagError(err);
+    } finally {
+      setDiagBusy(null);
+    }
+  }, [nodes, t]);
+
   if (loading && !data) return <LoadingState />;
   if (error && !data) return <ErrorBanner error={error} onRetry={() => void load()} />;
 
@@ -249,23 +320,61 @@ export function OverviewPage({
             </span>
           )}
         </div>
-        <button
-          type="button"
-          className="nx-btn is-sm"
-          onClick={() => {
-            void load();
-            void loadRuntime();
-          }}
-          disabled={loading}
-        >
-          <RefreshCw size={13} />
-          {t("common.refresh")}
-        </button>
+        <div className="nx-row">
+          <button
+            type="button"
+            className="nx-btn is-sm"
+            onClick={() => void downloadDiagnostic()}
+            disabled={diagBusy !== null}
+          >
+            <Download size={13} />
+            {diagBusy === "download" ? t("overview.diagnosticLoading") : t("overview.diagnosticDownload")}
+          </button>
+          <button
+            type="button"
+            className="nx-btn is-sm"
+            onClick={() => void copyDiagnosticSummary()}
+            disabled={diagBusy !== null}
+          >
+            <Copy size={13} />
+            {diagBusy === "copy" ? t("overview.diagnosticLoading") : t("overview.diagnosticCopy")}
+          </button>
+          <button
+            type="button"
+            className="nx-btn is-sm"
+            onClick={() => {
+              void load();
+              void loadRuntime();
+            }}
+            disabled={loading}
+          >
+            <RefreshCw size={13} />
+            {t("common.refresh")}
+          </button>
+        </div>
       </div>
+
+      {diagError != null && (
+        <div style={{ marginBottom: 14 }}>
+          <ErrorBanner error={diagError} />
+        </div>
+      )}
+      {diagNotice && (
+        <div className="nx-alert is-success" role="status" style={{ marginBottom: 14 }}>
+          {diagNotice}
+        </div>
+      )}
 
       {error != null && (
         <div style={{ marginBottom: 14 }}>
           <ErrorBanner error={error} onRetry={() => void load()} />
+        </div>
+      )}
+
+      {versionWarning && (
+        <div className="nx-alert is-warning" role="status" style={{ marginBottom: 14 }}>
+          <strong>{t("overview.versionSkewTitle")}</strong>
+          <span className="nx-mono">{versionWarning}</span>
         </div>
       )}
 
@@ -292,6 +401,7 @@ export function OverviewPage({
                 <tr>
                   <th scope="col">{t("overview.nodeName")}</th>
                   <th scope="col">{t("overview.nodePlatform")}</th>
+                  <th scope="col">{t("overview.nodeVersion")}</th>
                   <th scope="col">{t("diagnostics.status")}</th>
                   <th scope="col">{t("overview.nodeLastSeen")}</th>
                 </tr>
@@ -305,6 +415,9 @@ export function OverviewPage({
                     </td>
                     <td className="nx-mono nx-muted">
                       {n.os ?? "—"}/{n.arch ?? "—"}
+                    </td>
+                    <td className="nx-mono">
+                      {typeof n.version === "string" && n.version.trim() ? n.version : "—"}
                     </td>
                     <td>
                       <StatusBadge
@@ -385,33 +498,6 @@ export function OverviewPage({
         </section>
       )}
 
-      <section className="nx-card">
-        <div className="nx-card-head">
-          <h2 className="nx-card-title">{t("overview.contentTitle")}</h2>
-        </div>
-        {contentTotal === 0 ? (
-          <p className="nx-muted" style={{ margin: 0 }}>{t("overview.contentEmpty")}</p>
-        ) : (
-          <dl className="nx-kv">
-            <div>
-              <dt>{t("overview.recallDocs")}</dt>
-              <dd className="nx-mono">{data?.content.recall ?? 0}</dd>
-            </div>
-            <div>
-              <dt>{t("overview.recallCardsLabel")}</dt>
-              <dd className="nx-mono">{data?.content.cards ?? 0}</dd>
-            </div>
-            <div>
-              <dt>{t("overview.workflows")}</dt>
-              <dd className="nx-mono">{data?.content.workflows ?? 0}</dd>
-            </div>
-            <div>
-              <dt>{t("overview.evolution")}</dt>
-              <dd className="nx-mono">{data?.content.evolution ?? 0}</dd>
-            </div>
-          </dl>
-        )}
-      </section>
 
       <section className="nx-card">
         <div className="nx-card-head">
@@ -508,6 +594,71 @@ export function OverviewPage({
               </tbody>
             </table>
           </div>
+        )}
+      </section>
+
+      <section className="nx-card">
+        <div className="nx-card-head">
+          <h2 className="nx-card-title" id="overview-traces-title">
+            {t("overview.tracesTitle")}
+          </h2>
+          <StatusBadge
+            status={traces.some((tr) => tr.status === "error") ? "error" : "healthy"}
+            label={t("overview.tracesCount", { n: traces.length })}
+          />
+        </div>
+        {data?.traces == null ? (
+          <p className="nx-muted" style={{ margin: 0 }}>{t("overview.tracesUnavailable")}</p>
+        ) : traces.length === 0 ? (
+          <EmptyState title={t("overview.tracesEmpty")} />
+        ) : (
+          <div className="nx-table-wrap">
+            <table className="nx-table" role="table" aria-labelledby="overview-traces-title">
+              <thead role="rowgroup">
+                <tr role="row">
+                  <th scope="col" role="columnheader">{t("overview.traceTime")}</th>
+                  <th scope="col" role="columnheader">{t("overview.traceTool")}</th>
+                  <th scope="col" role="columnheader">{t("overview.traceNode")}</th>
+                  <th scope="col" role="columnheader">{t("overview.traceId")}</th>
+                  <th scope="col" role="columnheader">{t("overview.traceStatus")}</th>
+                  <th scope="col" role="columnheader" className="nx-num">{t("overview.traceDuration")}</th>
+                </tr>
+              </thead>
+              <tbody role="rowgroup">
+                {traces.map((tr, idx) => (
+                  <tr key={`${tr.at}-${tr.trace_id}-${idx}`} role="row">
+                    <td role="cell">
+                      <time dateTime={tr.at}>{formatTime(tr.at)}</time>
+                    </td>
+                    <td className="nx-mono" role="cell">
+                      {tr.tool}
+                      {tr.client && <div className="nx-muted">{tr.client}</div>}
+                      {tr.message && <div className="nx-muted">{tr.message}</div>}
+                    </td>
+                    <td role="cell">
+                      {tr.node_name || tr.node_id || "—"}
+                      {tr.node_name && tr.node_id && (
+                        <div className="nx-muted nx-mono">{tr.node_id}</div>
+                      )}
+                    </td>
+                    <td className="nx-mono" role="cell">{tr.trace_id || "—"}</td>
+                    <td role="cell">
+                      <StatusBadge
+                        status={tr.status}
+                        label={tr.status === "success" ? t("overview.traceSuccess") : t("overview.traceError")}
+                      />
+                    </td>
+                    <td className="nx-num nx-mono" role="cell">
+                      {tr.duration_ms != null ? `${tr.duration_ms}ms` : "—"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {data?.traces?.note && (
+          <div className="nx-muted" style={{ marginTop: 8 }}>{data.traces.note}</div>
         )}
       </section>
     </div>

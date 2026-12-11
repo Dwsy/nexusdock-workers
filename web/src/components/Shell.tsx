@@ -1,9 +1,8 @@
 import { useEffect, useState } from "react";
 import {
   Activity,
-  BookOpen,
+  Cable,
   Cpu,
-  GitBranch,
   KeyRound,
   Languages,
   LayoutDashboard,
@@ -14,7 +13,6 @@ import {
   Package,
   Plug,
   Settings,
-  Sparkles,
   Sun,
   Wrench,
   X,
@@ -24,14 +22,12 @@ import { useI18n, type MessageKey } from "../i18n";
 
 export type RouteKey =
   | "overview"
-  | "recall"
-  | "workflow"
   | "tasks"
   | "skills"
   | "plugins"
   | "mcp"
+  | "connect"
   | "diagnostics"
-  | "evolution"
   | "tools"
   | "settings";
 
@@ -46,8 +42,6 @@ const NAV_GROUPS: Array<{ groupKey: MessageKey; items: NavItem[] }> = [
     groupKey: "nav.group.workspace",
     items: [
       { key: "overview", labelKey: "nav.overview", icon: LayoutDashboard },
-      { key: "recall", labelKey: "nav.recall", icon: BookOpen },
-      { key: "workflow", labelKey: "nav.workflow", icon: GitBranch },
     ],
   },
   {
@@ -57,6 +51,7 @@ const NAV_GROUPS: Array<{ groupKey: MessageKey; items: NavItem[] }> = [
       { key: "skills", labelKey: "nav.skills", icon: Wrench },
       { key: "plugins", labelKey: "nav.plugins", icon: Package },
       { key: "mcp", labelKey: "nav.mcp", icon: Plug },
+      { key: "connect", labelKey: "nav.connect", icon: Cable },
       { key: "diagnostics", labelKey: "nav.diagnostics", icon: Activity },
     ],
   },
@@ -64,13 +59,12 @@ const NAV_GROUPS: Array<{ groupKey: MessageKey; items: NavItem[] }> = [
     groupKey: "nav.group.system",
     items: [
       { key: "tools", labelKey: "nav.tools", icon: Plug },
-      { key: "evolution", labelKey: "nav.evolution", icon: Sparkles },
       { key: "settings", labelKey: "nav.settings", icon: Settings },
     ],
   },
 ];
 
-const RUNTIME_ROUTES = new Set<RouteKey>(["tasks", "skills", "plugins", "mcp", "diagnostics"]);
+const RUNTIME_ROUTES = new Set<RouteKey>(["tasks", "skills", "plugins", "mcp", "connect", "diagnostics"]);
 
 type ThemeMode = "system" | "light" | "dark";
 

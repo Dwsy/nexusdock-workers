@@ -44,8 +44,8 @@
 1. **真实 Node 端到端**：用一个真的 AgentDock 节点（或高保真 fake）完成 配对→连接→握手→一次 tool.call→一次 runtime.request，全程在线上或 wrangler dev 跑通，不是只靠单元 mock。
 2. **错误与边界**：关键失败路径有测试和清晰错误码——节点离线、配对码过期/重用、token 失效、PKCE 失败、artifact 坏数据、额度超限。已有部分，补齐缺口。
 3. **可观测性**：`/v1/system/usage` 之外，补一个能看在线节点数、今日估算写入、最近错误的运维端点，并有测试。
-4. **前端可用**：登录页 + 节点列表 + 配对码创建 + 基本 Recall 浏览，能在浏览器真实点通（当前 UI 是原版产物，文案改过，但没验证过完整交互链）。
-5. **数据不丢**：验证 Recall / workflow / private-notes 写入后可读、重启 worker（新部署）后仍在 DO 中。
+4. **前端可用**：登录页 + 节点列表 + 配对码创建，能在浏览器真实点通（当前 UI 是原版产物，文案改过，但没验证过完整交互链）。
+5. **数据不丢**：验证会话/节点数据重启 worker（新部署）后仍在 DO 中。
 6. **部署可复现**：从空账号到线上可用，一条脚本或一份 runbook 走完（init-admin.sh 已有雏形，补齐到含 secrets/域名/验证）。
 7. **回归保护**：任何改动后 typecheck + 全量测试 + verify:phases 全绿；新增功能必带测试。
 
@@ -64,3 +64,5 @@
 ## 第一件事
 
 先跑一遍 `npm run typecheck && npx vitest run && npm run verify:phases` 确认基线，然后从验收清单第 1 条（真实 Node 端到端）开始。遇到需要用户决定的（比如要不要真的拉一个 AgentDock 节点、要不要改线上域名），在 chat 里问清楚，不要自己假设。
+
+> 2026-12-11：recall / workflow 模板 / private notes 已整栈砍除（工具、存储、HTTP 路由、网页三页）；`agentdock_context.shared.rules` 现为空。

@@ -52,4 +52,4 @@ export const SESSION_ABSOLUTE_MS = 7 * 24 * 3600_000;
 export const SESSION_REMEMBER_IDLE_MS = 7 * 24 * 3600_000;
 export const SESSION_REMEMBER_ABSOLUTE_MS = 30 * 24 * 3600_000;
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 7;

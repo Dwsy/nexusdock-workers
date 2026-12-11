@@ -18,7 +18,6 @@ Documentation:
 - **Worker (`src/index.ts`, `src/routes/`)**: HTTP routing, auth/CSRF, MCP Streamable HTTP (`/mcp`, `/mcp/manual`, `/mcp/manual/nodes/:id`), OAuth 2.0/DCR, runtime proxy, cloud tool policy (`/v1/settings/tools`), server icons (`serverInfo.icons` + favicon/manifest), and static Web UI
 - **ControlDO**: accounts, sessions, OAuth grants, node registry, pairing codes, MCP token, cloud tool profiles, and audit log (single strongly-consistent DO SQLite)
 - **NodeDO** (one per node): WebSocket Hibernation bridge, pending RPC, heartbeat alarm, and artifact chunked transfer
-- **RecallDO**: Recall documents, workflow templates, cards, encrypted private notes, and lifecycle records (DO SQLite)
 - **Web UI (`web/` → `public/`)**: React/Vite management console built with `npm run web:build`
 - **Companion Go CLI (`cli/`)**: zero-dependency Go CLI (`nexusdock-cli`) speaking both the `/v1/*` control-plane API and stateless `/mcp` JSON-RPC 2.0
 
@@ -97,13 +96,14 @@ bash scripts/init-admin.sh
    - Manage exposed `/mcp` tools and saved profiles under **Settings → Tool policy** (`/v1/settings/tools`) or via `nexusdock-cli policy`.
    - Manage OAuth grants (app name, User-Agent, last request, custom labels, revocation) under **Settings → MCP access → OAuth clients**.
 
-MCP exposes the 8 canonical tools (`agentdock_context`, `workspace_context`, `recall_search`, `recall_read`, `recall_write`, `recall_maintain`, `private_note_manage`, `workflow_template_manage`) plus all node-published tools routed by `node_id` over WebSocket.
+MCP exposes `agentdock_context` (plus node-published `workspace_context`) and all node-published tools routed by `node_id` over WebSocket.
 
 ## Differences from the Go Edition (Known Trade-offs)
 
 - **Password hashing**: PBKDF2-SHA256 (100k iterations, workerd's hard cap) instead of argon2id; the algorithm prefix is stored in the hash for future migration.
-- **Storage**: Durable Object SQLite (no filesystem or R2; persistent vector reindexing endpoints explicitly return `501`).
-- **Encrypted private notes**: WebCrypto `AES-GCM-256` derived from `NEXUS_MASTER_SECRET` instead of `age`/X25519 `.keys` files.
+- **Storage**: Durable Object SQLite (no filesystem or R2); embedding/vector search was removed on 2026-12-10.
 - **Artifacts**: signed URLs, chunked transfers, SHA-256 verification; 64 MiB download buffer cap within the 128 MiB isolate memory limit.
 - **MCP transport**: stateless JSON over HTTP POST (`GET /mcp` returns `405`); `ui://agentdock/*` uses a lightweight compatible renderer.
 - **OAuth 2.0**: full DCR + PKCE S256 + refresh token rotation + replay detection.
+
+> 2026-12-11: recall / workflow templates / private notes removed entirely (tools, storage, HTTP routes, web pages); `agentdock_context.shared.rules` is now empty.
